@@ -1,8 +1,6 @@
 package uz.ex.sip2go.service
 
 import android.media.AudioManager
-import android.net.ConnectivityManager
-import android.net.Network
 import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
@@ -88,9 +86,9 @@ class DeviceClient(
     private val appContext: android.content.Context,
     private val settingsStore: SettingsStore,
     private val callHistoryStore: CallHistoryStore,
+    private val fcmManager: FcmManager,
 ) : DeviceWebSocketListener {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val fcmManager = FcmManager(settingsStore)
     private val networkMonitor = NetworkMonitor(
         appContext,
         onNetworkAvailable = { onNetworkAvailable() },
@@ -149,7 +147,6 @@ class DeviceClient(
     private var ringbackRouter: CallAudioRouter? = null
     private var ringbackAudioMode = AudioManager.MODE_NORMAL
     private var pendingDialNumber: String = ""
-    private var queuedDialNumber: String? = null
     private var reconnectAttempt = 0
     /**
      * Calls the user ended locally (hangup/reject). While the gateway may not
@@ -170,7 +167,6 @@ class DeviceClient(
     private var networkSettleJob: Job? = null
     private var resyncWaitJob: Job? = null
     private var callLinkWatchdogJob: Job? = null
-    private var connectedNetworkHandle: Network? = null
     private var lastWsActivityMs = 0L
     private var connectStartedAtMs = 0L
     private var recoveryRegisteredAtMs = 0L
@@ -396,7 +392,6 @@ class DeviceClient(
         idleJob?.cancel()
         networkSettleJob?.cancel()
         resyncWaitJob?.cancel()
-        unbindActiveNetwork()
         stopConnectWatchdog()
         stopAudio()
         scope.launch { discardCallRecording() }
@@ -427,7 +422,14 @@ class DeviceClient(
     /** True while dialing or any call screen should stay up (incl. optimistic outgoing UI). */
     fun isCallSessionActive(): Boolean = hasCallUi()
 
-    suspend fun dialWhenReadyViaTelecom(number: String) {
+    /** Dial from the app: through Android Telecom when available. */
+    suspend fun dialWhenReadyViaTelecom(number: String) = dialWhenReadyInternal(number, viaTelecom = true)
+
+    /** Dial for a call Telecom already placed (SipConnectionService): straight to the gateway. */
+    suspend fun dialWhenReady(number: String) = dialWhenReadyInternal(number, viaTelecom = false)
+
+    /** Connect if needed, then dial once the WebSocket is registered. */
+    private suspend fun dialWhenReadyInternal(number: String, viaTelecom: Boolean) {
         val trimmed = number.trim()
         if (trimmed.isEmpty()) {
             _statusMessage.value = msg(R.string.status_enter_number)
@@ -448,7 +450,7 @@ class DeviceClient(
             }
         }
         if (!isPendingDial(trimmed)) return // cancelled while connecting
-        if (TelecomBridge.placeOutgoing(trimmed)) {
+        if (viaTelecom && TelecomBridge.placeOutgoing(trimmed)) {
             return
         }
         sendOutgoingDial(trimmed)
@@ -505,31 +507,6 @@ class DeviceClient(
             return
         }
         beginOutgoingDial(trimmed)
-        sendOutgoingDial(trimmed)
-    }
-
-    /** Connect if needed and dial once the WebSocket is registered. */
-    suspend fun dialWhenReady(number: String) {
-        val trimmed = number.trim()
-        if (trimmed.isEmpty()) {
-            _statusMessage.value = msg(R.string.status_enter_number)
-            return
-        }
-        if (isRealCallUi()) {
-            _statusMessage.value = msg(R.string.status_already_in_call)
-            return
-        }
-        beginOutgoingDial(trimmed)
-        connectForOutgoing()
-        if (_connectionState.value != ConnectionState.REGISTERED) {
-            _statusMessage.value = msg(R.string.status_connecting)
-            if (!awaitRegistered(DIAL_CONNECT_TIMEOUT_MS)) {
-                cancelPendingOutgoing()
-                _statusMessage.value = msg(R.string.status_could_not_connect)
-                return
-            }
-        }
-        if (!isPendingDial(trimmed)) return // cancelled while connecting
         sendOutgoingDial(trimmed)
     }
 
@@ -919,7 +896,6 @@ class DeviceClient(
         connectInFlight = false
         stopConnectWatchdog()
         stopCallLinkWatchdog()
-        unbindActiveNetwork()
         resyncWaitJob?.cancel()
         reconnectJob?.cancel()
         pingJob?.cancel()
@@ -1049,30 +1025,6 @@ class DeviceClient(
             fcmToken = fcmToken,
             listener = this,
         ).also { it.connect() }
-    }
-
-    private fun bindToActiveNetwork(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-            return false
-        }
-        val network = networkMonitor.preferredNetwork() ?: return false
-        val cm = appContext.getSystemService(ConnectivityManager::class.java)
-        val bound = cm.bindProcessToNetwork(network)
-        if (bound) {
-            connectedNetworkHandle = network
-            Log.i(TAG, "Process bound to network $network")
-        } else {
-            Log.w(TAG, "Could not bind process to network $network")
-        }
-        return bound
-    }
-
-    private fun unbindActiveNetwork() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-            return
-        }
-        connectedNetworkHandle = null
-        appContext.getSystemService(ConnectivityManager::class.java).bindProcessToNetwork(null)
     }
 
     private fun enterCallSession() {
@@ -1317,8 +1269,7 @@ class DeviceClient(
                 appInForeground ||
                 _activeCall.value != null ||
                 _incomingCall.value != null ||
-                _outgoingCall.value != null ||
-                queuedDialNumber != null
+                _outgoingCall.value != null
             ) {
                 return@launch
             }
@@ -1358,7 +1309,6 @@ class DeviceClient(
         stopCallRecoveryLoop()
         stopCallLinkWatchdog()
         stopNetworkMonitor()
-        unbindActiveNetwork()
         webSocket?.disconnect()
         webSocket = null
         shouldRun = false
@@ -1680,12 +1630,6 @@ class DeviceClient(
         startPingLoop()
         if (_callReconnecting.value || recoverySnapshot != null) {
             scheduleResyncOrEnd()
-        }
-        queuedDialNumber?.let { number ->
-            queuedDialNumber = null
-            if (_outgoingCall.value == null && _activeCall.value == null) {
-                dial(number)
-            }
         }
     }
 
@@ -2166,7 +2110,6 @@ class DeviceClient(
         connectInFlight = false
         stopCallRecoveryLoop()
         leaveCallSession()
-        unbindActiveNetwork()
         clearCallRecovery()
         val shouldStopAudio = _activeCall.value?.callId == callId
         scope.launch { completeCallEnd(callId, reason) }

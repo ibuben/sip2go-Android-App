@@ -43,12 +43,13 @@ class CallAudioRouter(
         releaseKeepRoute()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching { audioManager.clearCommunicationDevice() }
-        }
-        @Suppress("DEPRECATION")
-        runCatching {
-            audioManager.stopBluetoothSco()
-            audioManager.isBluetoothScoOn = false
-            audioManager.isSpeakerphoneOn = false
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching {
+                audioManager.stopBluetoothSco()
+                audioManager.isBluetoothScoOn = false
+                audioManager.isSpeakerphoneOn = false
+            }
         }
         routePreference = RoutePreference.AUTO
         preferredExternal = null
@@ -169,22 +170,28 @@ class CallAudioRouter(
         }
     }
 
+    // Android 12+: setCommunicationDevice only. Mixing it with the deprecated
+    // isSpeakerphoneOn / startBluetoothSco makes some devices flip the route
+    // back; the legacy calls stay as a fallback for older versions or when
+    // no matching device is offered.
     private fun applyPhoneSpeaker() {
-        disableLegacyBluetoothSco()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val speaker = audioManager.availableCommunicationDevices.firstOrNull {
                 it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
             }
-            if (speaker != null) {
-                runCatching { audioManager.setCommunicationDevice(speaker) }
-            }
+            val ok = speaker != null &&
+                runCatching { audioManager.setCommunicationDevice(speaker) }.getOrDefault(false)
+            if (ok) return
         }
+        disableLegacyBluetoothSco()
         setSpeakerphoneLegacy(true)
     }
 
     private fun applyPhoneEarpiece() {
-        disableLegacyBluetoothSco()
-        setSpeakerphoneLegacy(false)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            disableLegacyBluetoothSco()
+            setSpeakerphoneLegacy(false)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val earpiece = audioManager.availableCommunicationDevices.firstOrNull {
                 it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE

@@ -287,8 +287,18 @@ object IncomingCallNotifier {
         manager.createNotificationChannel(channel)
     }
 
+    /**
+     * The full-screen intent and the call activity (setTurnScreenOn) light the
+     * screen on their own. Only when Android 14+ has the full-screen permission
+     * revoked is there nothing to wake it, and the heads-up notification would
+     * ring unseen in the dark: then fall back to the deprecated screen wake
+     * lock, which has no replacement for this case.
+     */
     private fun wakeScreen(context: Context) {
         releaseWakeLock()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        val nm = context.getSystemService(NotificationManager::class.java)
+        if (nm == null || nm.canUseFullScreenIntent()) return
         val pm = context.getSystemService(PowerManager::class.java) ?: return
         @Suppress("DEPRECATION")
         wakeLock = pm.newWakeLock(
