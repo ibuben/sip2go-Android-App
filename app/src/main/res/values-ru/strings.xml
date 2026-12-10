@@ -123,6 +123,9 @@
     <string name="settings_language_system">По умолчанию</string>
     <string name="settings_language_english">English</string>
     <string name="settings_language_russian">Русский</string>
+    <string name="provision_link_confirm_title">Применить ссылку настройки?</string>
+    <string name="provision_link_confirm_message">Ссылка подключит приложение к серверу %1$s и заменит текущие настройки. Продолжайте, только если получили ссылку от своего администратора.</string>
+    <string name="provision_link_confirm_apply">Применить</string>
     <string name="settings_qr_title">Быстрая настройка</string>
     <string name="settings_qr_desc">Отсканируйте одноразовый QR или откройте ссылку из веб-конфигуратора. Код срабатывает один раз при первой настройке.</string>
     <string name="settings_qr_scan">Сканировать QR</string>

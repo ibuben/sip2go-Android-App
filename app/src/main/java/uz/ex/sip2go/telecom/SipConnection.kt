@@ -114,14 +114,18 @@ class SipConnection(
     override fun onDisconnect() {
         val id = callId
         Log.i(TAG, "Telecom disconnect callId=$id")
+        val client = (appContext.applicationContext as SipTgApp).deviceClient
         if (id != null) {
-            (appContext.applicationContext as SipTgApp).deviceClient.hangupCallFromTelecom(id)
+            client.hangupCallFromTelecom(id)
+        } else if (!isIncoming) {
+            // Ended (headset, car, system UI) before the gateway assigned an id.
+            client.cancelOutgoingFromTelecom(address)
         }
         markDisconnected(DisconnectCause(DisconnectCause.LOCAL))
     }
 
     override fun onAbort() {
-        onReject()
+        if (isIncoming) onReject() else onDisconnect()
     }
 
     override fun onAvailableCallEndpointsChanged(availableEndpoints: MutableList<CallEndpoint>) {

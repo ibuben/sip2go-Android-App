@@ -180,8 +180,10 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { results ->
-        if (results.values.all { it }) {
+    ) { _ ->
+        // Only the microphone is mandatory. Contacts, Bluetooth and
+        // notifications improve the experience but must not block calls.
+        if (hasMicPermission()) {
             maybeRequestOverlayPermission()
             maybeRequestFullScreenIntent()
             startDeviceService(pendingOutgoingConnect)
@@ -197,7 +199,6 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        configureIncomingCallUi()
         super.onCreate(savedInstanceState)
         openHistoryRequest.value = intent.getBooleanExtra(EXTRA_OPEN_HISTORY, false)
         handleIncomingIntent(intent)
@@ -273,7 +274,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 pendingProvisionRaw?.let { raw ->
                     pendingProvisionRaw = null
-                    handleProvisionQr(raw)
+                    confirmProvisionLink(raw)
                 }
             }
 
@@ -303,6 +304,14 @@ class MainActivity : ComponentActivity() {
             }
             val serviceRunning = connectionState != ConnectionState.STOPPED
             val isIdle = connectionState == ConnectionState.IDLE
+
+            // The main screen (history, recordings, settings with the device
+            // token) must never be reachable over the lock screen: only show
+            // over it while a call is on screen.
+            val hasCallUi = activeCall != null || outgoingCall != null || incomingCall != null
+            LaunchedEffect(hasCallUi) {
+                setShowOverLockScreen(hasCallUi)
+            }
 
             LaunchedEffect(incomingCall?.callId) {
                 if (incomingCall != null) {
@@ -577,9 +586,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        if (!app.deviceClient.isCallSessionActive()) {
-            app.deviceClient.setAppInForeground(false)
-        }
+        // Always report: during a call DeviceClient keeps the connection up on
+        // its own, and afterwards it must know the UI is gone to go idle.
+        app.deviceClient.setAppInForeground(false)
         super.onStop()
     }
 
@@ -591,8 +600,28 @@ class MainActivity : ComponentActivity() {
             openHistoryRequest.value = true
         }
         extractProvisionRaw(intent)?.let { raw ->
-            lifecycleScope.launch { handleProvisionQr(raw) }
+            confirmProvisionLink(raw)
         }
+    }
+
+    /**
+     * A setup link can come from any web page or chat. Applying it silently
+     * would let anyone redirect calls to their own server, so ask first and
+     * show which server it points to. (A scanned QR is already a deliberate
+     * user action and is applied directly.)
+     */
+    private fun confirmProvisionLink(raw: String) {
+        val payload = QrProvisionParser.parse(raw) ?: return
+        val server = runCatching { Uri.parse(payload.server).host }.getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: payload.server
+        android.app.AlertDialog.Builder(this)
+            .setTitle(R.string.provision_link_confirm_title)
+            .setMessage(getString(R.string.provision_link_confirm_message, server))
+            .setPositiveButton(R.string.provision_link_confirm_apply) { _, _ ->
+                lifecycleScope.launch { handleProvisionQr(raw) }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun handleProvisionIntent(intent: Intent?) {
@@ -606,10 +635,10 @@ class MainActivity : ComponentActivity() {
         return raw.takeIf { QrProvisionParser.parse(it) != null }
     }
 
-    private fun configureIncomingCallUi() {
+    private fun setShowOverLockScreen(enabled: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
+            setShowWhenLocked(enabled)
+            setTurnScreenOn(enabled)
         }
     }
 
@@ -617,8 +646,14 @@ class MainActivity : ComponentActivity() {
         if (intent?.getBooleanExtra(EXTRA_INCOMING_CALL, false) != true) {
             return
         }
-        configureIncomingCallUi()
+        // Opened for a call: allow over the lock screen right away; the
+        // composition switches it off again once no call is on screen.
+        setShowOverLockScreen(true)
     }
+
+    private fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
 
     private fun requestPermissionsAndConnect(forOutgoing: Boolean) {
         val required = buildList {

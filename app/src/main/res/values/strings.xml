@@ -123,6 +123,9 @@
     <string name="settings_language_system">Default</string>
     <string name="settings_language_english">English</string>
     <string name="settings_language_russian">Русский</string>
+    <string name="provision_link_confirm_title">Apply setup link?</string>
+    <string name="provision_link_confirm_message">The link will connect this app to the server %1$s and replace the current settings. Continue only if you got this link from your administrator.</string>
+    <string name="provision_link_confirm_apply">Apply</string>
     <string name="settings_qr_title">Quick setup</string>
     <string name="settings_qr_desc">Scan a one-time QR code or open a setup link from the gateway web configurator. The code is consumed on first use.</string>
     <string name="settings_qr_scan">Scan QR</string>
