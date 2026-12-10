@@ -59,6 +59,12 @@ import uz.ex.sip2go.ui.theme.SipTgTheme
 class MainActivity : ComponentActivity() {
     private val app by lazy { application as SipTgApp }
     private val openHistoryRequest = mutableStateOf(false)
+
+    /**
+     * Bumped on every resume. Permission and system-setting checks read it, so
+     * warnings refresh when the user comes back from the system settings.
+     */
+    private val resumeCount = mutableStateOf(0)
     private var ringtonePickerCallback: ((String?) -> Unit)? = null
     private var applyProvisionClaim: ((ProvisionClaimResult) -> Unit)? = null
     private var pendingProvisionRaw: String? = null
@@ -293,8 +299,9 @@ class MainActivity : ComponentActivity() {
             val lastDialedNumber by app.callHistoryStore.lastDialedNumber.collectAsState(initial = null)
             val unreadMissedCount by app.callHistoryStore.unreadMissedCount.collectAsState(initial = 0)
             val openHistoryTab by openHistoryRequest
+            val resumed by resumeCount
             var telecomStatus by remember { mutableStateOf(TelecomStatus.Unavailable) }
-            LaunchedEffect(activeCall, incomingCall, outgoingCall, connectionState) {
+            LaunchedEffect(activeCall, incomingCall, outgoingCall, connectionState, resumed) {
                 telecomStatus = withContext(Dispatchers.IO) {
                     runCatching {
                         TelecomBridge.ensureRegistered()
@@ -387,12 +394,16 @@ class MainActivity : ComponentActivity() {
                             }
                             else -> {
                                 val context = LocalContext.current
-                                val overlayOk = IncomingCallOverlay.canDrawOverlays(context)
-                                val fullScreenOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                                    context.getSystemService(NotificationManager::class.java)
-                                        .canUseFullScreenIntent()
-                                } else {
-                                    true
+                                val overlayOk = remember(resumed) {
+                                    IncomingCallOverlay.canDrawOverlays(context)
+                                }
+                                val fullScreenOk = remember(resumed) {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                        context.getSystemService(NotificationManager::class.java)
+                                            .canUseFullScreenIntent()
+                                    } else {
+                                        true
+                                    }
                                 }
                                 PhoneAppScreen(
                                     settings = draftSettings,
@@ -583,6 +594,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumeCount.value++
     }
 
     override fun onStop() {

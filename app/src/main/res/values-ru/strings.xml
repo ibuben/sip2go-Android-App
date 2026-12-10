@@ -186,4 +186,15 @@
     <string name="toast_saved">Сохранено</string>
     <string name="label_unknown">Неизвестно</string>
     <string name="overlay_window_title">Входящий sip2go</string>
+    <string name="status_answer_no_connection">Не удалось ответить — нет связи с сервером</string>
+    <string name="error_call_not_found">Звонок уже завершён</string>
+    <string name="error_invalid_number">Неверный номер</string>
+    <string name="error_device_not_mapped">Для этого устройства на сервере не назначена линия — обратитесь к администратору</string>
+    <string name="error_invalid_credentials">Сервер не принял это устройство — настройте его заново (QR-код)</string>
+    <string name="error_dtmf_failed">Не удалось отправить тональный сигнал</string>
+    <string name="error_hold_failed">Не удалось поставить звонок на удержание</string>
+    <string name="error_transfer_failed">Не удалось перевести звонок</string>
+    <string name="error_sip_unavailable">Телефонная линия недоступна — попробуйте позже</string>
+    <string name="error_dial_failed">Не удалось позвонить</string>
+    <string name="error_server_generic">Ошибка сервера: %1$s</string>
 </resources>

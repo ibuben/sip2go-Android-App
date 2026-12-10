@@ -159,6 +159,11 @@ object IncomingCallNotifier {
 
     fun isShowing(callId: UUID): Boolean = activeCallId == callId
 
+    fun isShowingAnyCall(): Boolean = activeCallId != null
+
+    /** Remove a leftover incoming-call notification. */
+    fun cancelNotification(context: Context) = cancelAlertNotification(context)
+
     private fun presentCallUi(
         context: Context,
         callIntent: Intent,

@@ -621,13 +621,31 @@ class DeviceClient(
             if (_connectionState.value != ConnectionState.REGISTERED) {
                 _statusMessage.value = msg(R.string.status_connecting)
                 if (!awaitRegistered(PUSH_ACCEPT_TIMEOUT_MS)) {
-                    _statusMessage.value = msg(R.string.status_could_not_connect)
+                    // Could not reach the gateway: the call cannot be answered.
+                    // Close the silent call screen instead of leaving it hanging;
+                    // if the gateway offers the call again once online, it rings again.
+                    if (_incomingCall.value?.callId == call.callId) {
+                        IncomingCallNotifier.dismiss(appContext)
+                        TelecomBridge.notifyEnded(call.callId, "failed")
+                        _incomingCall.value = null
+                        completeCallEnd(call.callId, "unanswerable")
+                        scheduleGoIdle()
+                        releaseIfInBackground()
+                    }
+                    _statusMessage.value = msg(R.string.status_answer_no_connection)
                     return@launch
                 }
             }
             webSocket?.sendControl(Protocol.ACCEPT, call.callId)
         }
     }
+
+    /** Notification actions: is [callId] the incoming call still ringing? */
+    fun isRingingCall(callId: UUID): Boolean = _incomingCall.value?.callId == callId
+
+    /** Notification actions: is [callId] the call in progress (or being placed)? */
+    fun isOngoingCall(callId: UUID): Boolean =
+        _activeCall.value?.callId == callId || _outgoingCall.value?.callId == callId
 
     fun rejectCall() {
         val call = _incomingCall.value ?: return
@@ -1891,7 +1909,7 @@ class DeviceClient(
 
     override fun onError(message: String) {
         Log.e(TAG, "server error: $message")
-        _statusMessage.value = message
+        _statusMessage.value = localizeServerError(message)
         if (_outgoingCall.value?.callId == PLACEHOLDER_CALL_ID ||
             (pendingDialNumber.isNotEmpty() && _activeCall.value == null)
         ) {
@@ -1902,6 +1920,25 @@ class DeviceClient(
             shouldRun = false
             keepConnected = false
         }
+    }
+
+    /** Gateway errors arrive in English; show the known ones in the app's language. */
+    private fun localizeServerError(message: String): String {
+        val key = message.trim().lowercase()
+        val res = when {
+            key == "call not found" -> R.string.error_call_not_found
+            key == "invalid number" -> R.string.error_invalid_number
+            key == "already in call" -> R.string.status_already_in_call
+            key == "device not mapped" -> R.string.error_device_not_mapped
+            key == "invalid credentials" -> R.string.error_invalid_credentials
+            key == "dtmf failed" -> R.string.error_dtmf_failed
+            key == "hold failed" -> R.string.error_hold_failed
+            key == "transfer failed" -> R.string.error_transfer_failed
+            key == "sip service unavailable" -> R.string.error_sip_unavailable
+            key == "sip call failed" || key == "dial failed" -> R.string.error_dial_failed
+            else -> null
+        }
+        return if (res != null) msg(res) else msg(R.string.error_server_generic, message)
     }
 
     override fun onDialing(callId: UUID, caller: String, number: String) {
