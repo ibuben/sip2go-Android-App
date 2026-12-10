@@ -22,8 +22,16 @@ import android.os.VibratorManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
+import android.media.AudioManager
+import android.provider.ContactsContract
+import android.provider.Settings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uz.ex.sip2go.contacts.ContactLookup
 import uz.ex.sip2go.R
 import uz.ex.sip2go.SipTgApp
 import uz.ex.sip2go.data.DeviceSettings
@@ -49,6 +57,13 @@ object IncomingCallNotifier {
     private var callUiVisible = false
     private var callActivityFinisher: (() -> Unit)? = null
 
+    /** Background work for alerting (settings, contacts) — never on the main thread. */
+    private val alertScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Bumped on every show/stop so a late async start cannot ring a finished call. */
+    @Volatile
+    private var alertGeneration = 0
+
     fun show(
         context: Context,
         callId: UUID,
@@ -63,8 +78,7 @@ object IncomingCallNotifier {
         CallAudioFocus.acquire(appContext)
         createAlertChannel(appContext)
         wakeScreen(appContext)
-        startRingtone(appContext)
-        startVibration(appContext)
+        startAlertSound(appContext, caller)
 
         val callIntent = buildCallIntent(appContext, callId)
         mainHandler.post {
@@ -109,6 +123,7 @@ object IncomingCallNotifier {
     /** Stop ringtone/vibration/heads-up — keep call screen visible (e.g. on accept). */
     fun stopAlert(context: Context) {
         val appContext = context.applicationContext
+        alertGeneration++
         stopRingtone()
         stopVibration(appContext)
         releaseWakeLock()
@@ -288,9 +303,82 @@ object IncomingCallNotifier {
         wakeLock = null
     }
 
-    private fun startRingtone(context: Context) {
+    /**
+     * Ringtone and vibration as the phone's own dialer would do them: the ringer
+     * mode (silent / vibrate / sound), "vibrate for calls" and Do Not Disturb
+     * are respected. Settings and contacts are read off the main thread.
+     */
+    private fun startAlertSound(context: Context, caller: String) {
+        val generation = ++alertGeneration
         stopRingtone()
-        val uri = resolveRingtoneUri(context) ?: return
+        stopVibration(context)
+        alertScope.launch {
+            val allowedByDnd = callAllowedByDnd(context, caller)
+            val ringtoneUri = if (allowedByDnd) resolveRingtoneUri(context) else null
+            withContext(Dispatchers.Main) {
+                if (generation != alertGeneration) return@withContext
+                if (!allowedByDnd) {
+                    Log.i(TAG, "Do Not Disturb: incoming call shown silently")
+                    return@withContext
+                }
+                val audioManager = context.getSystemService(AudioManager::class.java)
+                when (audioManager?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL) {
+                    AudioManager.RINGER_MODE_SILENT -> Unit
+                    AudioManager.RINGER_MODE_VIBRATE -> startVibration(context)
+                    else -> {
+                        ringtoneUri?.let { startRingtone(context, it) }
+                        if (vibrateWhenRinging(context)) startVibration(context)
+                    }
+                }
+            }
+        }
+    }
+
+    /** "Vibrate for calls" (Settings → Sound). Unknown on some devices: vibrate. */
+    private fun vibrateWhenRinging(context: Context): Boolean =
+        runCatching {
+            Settings.System.getInt(context.contentResolver, "vibrate_when_ringing", 1) != 0
+        }.getOrDefault(true)
+
+    /** Whether Do Not Disturb lets this call ring (same rules as for phone calls). */
+    private fun callAllowedByDnd(context: Context, caller: String): Boolean {
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return true
+        return when (nm.currentInterruptionFilter) {
+            NotificationManager.INTERRUPTION_FILTER_ALL,
+            NotificationManager.INTERRUPTION_FILTER_UNKNOWN,
+            -> true
+            NotificationManager.INTERRUPTION_FILTER_PRIORITY -> {
+                val policy = runCatching { nm.notificationPolicy }.getOrNull() ?: return true
+                if (policy.priorityCategories and
+                    NotificationManager.Policy.PRIORITY_CATEGORY_CALLS == 0
+                ) {
+                    return false
+                }
+                when (policy.priorityCallSenders) {
+                    NotificationManager.Policy.PRIORITY_SENDERS_ANY -> true
+                    NotificationManager.Policy.PRIORITY_SENDERS_CONTACTS ->
+                        ContactLookup.lookup(context, caller) != null
+                    NotificationManager.Policy.PRIORITY_SENDERS_STARRED ->
+                        ContactLookup.lookup(context, caller)?.let { isStarred(context, it.contactId) } == true
+                    else -> true
+                }
+            }
+            else -> false // ALARMS only or total silence
+        }
+    }
+
+    private fun isStarred(context: Context, contactId: Long): Boolean = runCatching {
+        context.contentResolver.query(
+            ContactsContract.Contacts.CONTENT_URI,
+            arrayOf(ContactsContract.Contacts.STARRED),
+            "${ContactsContract.Contacts._ID} = ?",
+            arrayOf(contactId.toString()),
+            null,
+        )?.use { cursor -> cursor.moveToFirst() && cursor.getInt(0) == 1 } ?: false
+    }.getOrDefault(false)
+
+    private fun startRingtone(context: Context, uri: Uri) {
+        stopRingtone()
         try {
             ringtonePlayer = MediaPlayer().apply {
                 setDataSource(context, uri)
@@ -318,14 +406,12 @@ object IncomingCallNotifier {
         ringtonePlayer = null
     }
 
-    private fun resolveRingtoneUri(context: Context): Uri? {
+    private suspend fun resolveRingtoneUri(context: Context): Uri? {
         val customUri = try {
             val app = context.applicationContext as? SipTgApp ?: return RingtoneManager.getDefaultUri(
                 RingtoneManager.TYPE_RINGTONE,
             )
-            runBlocking {
-                app.settingsStore.settings.first().ringtoneUri
-            }
+            app.settingsStore.settings.first().ringtoneUri
         } catch (_: Exception) {
             null
         }

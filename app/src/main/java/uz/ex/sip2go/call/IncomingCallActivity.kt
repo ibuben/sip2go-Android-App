@@ -1,6 +1,5 @@
 package uz.ex.sip2go.call
 
-import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -32,13 +31,9 @@ class IncomingCallActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         configureLockScreen()
         super.onCreate(savedInstanceState)
-        dismissKeyguardIfNeeded()
-
-        val keyguard = getSystemService(KeyguardManager::class.java)
-        val locked = keyguard?.isKeyguardLocked == true
-        if (!locked) {
-            IncomingCallNotifier.onCallUiVisible(this)
-        }
+        // The call is answered over the lock screen, like the system dialer:
+        // no PIN prompt. The rest of the app still needs unlocking.
+        IncomingCallNotifier.onCallUiVisible(this)
         IncomingCallNotifier.registerCallActivity(finishCallUi)
 
         setContent {
@@ -122,29 +117,15 @@ class IncomingCallActivity : ComponentActivity() {
     }
 
     private fun configureLockScreen() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
-        }
-        @Suppress("DEPRECATION")
-        window.addFlags(
-            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD,
-        )
-    }
-
-    private fun dismissKeyguardIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val keyguard = getSystemService(KeyguardManager::class.java) ?: return
-            keyguard.requestDismissKeyguard(
-                this,
-                object : KeyguardManager.KeyguardDismissCallback() {
-                    override fun onDismissSucceeded() {
-                        IncomingCallNotifier.onCallUiVisible(this@IncomingCallActivity)
-                    }
-                },
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
             )
         }
     }
