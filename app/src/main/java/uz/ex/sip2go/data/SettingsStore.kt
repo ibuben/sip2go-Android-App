@@ -59,6 +59,16 @@ class SettingsStore(context: Context) {
         )
     }
 
+    /**
+     * The user pressed Stop. Kept apart from [DeviceSettings] so that saving
+     * the settings form never resets it; cleared when the user connects again.
+     */
+    val userStopped: Flow<Boolean> = dataStore.data.map { prefs -> prefs[KEY_USER_STOPPED] ?: false }
+
+    suspend fun setUserStopped(stopped: Boolean) {
+        dataStore.edit { prefs -> prefs[KEY_USER_STOPPED] = stopped }
+    }
+
     init {
         scope.launch {
             if (localePrefs.contains(LOCALE_TAG_KEY)) {
@@ -128,5 +138,6 @@ class SettingsStore(context: Context) {
         private val KEY_MISSED_NOTIFICATIONS = booleanPreferencesKey("missed_call_notifications")
         private val KEY_RECORD_CALLS_DEFAULT = booleanPreferencesKey("record_calls_default")
         private val KEY_RINGTONE_URI = stringPreferencesKey("ringtone_uri")
+        private val KEY_USER_STOPPED = booleanPreferencesKey("user_stopped")
     }
 }

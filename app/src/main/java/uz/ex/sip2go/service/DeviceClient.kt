@@ -1,8 +1,6 @@
 package uz.ex.sip2go.service
 
 import android.media.AudioManager
-import android.net.ConnectivityManager
-import android.net.Network
 import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
@@ -88,9 +86,9 @@ class DeviceClient(
     private val appContext: android.content.Context,
     private val settingsStore: SettingsStore,
     private val callHistoryStore: CallHistoryStore,
+    private val fcmManager: FcmManager,
 ) : DeviceWebSocketListener {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val fcmManager = FcmManager(settingsStore)
     private val networkMonitor = NetworkMonitor(
         appContext,
         onNetworkAvailable = { onNetworkAvailable() },
@@ -149,9 +147,17 @@ class DeviceClient(
     private var ringbackRouter: CallAudioRouter? = null
     private var ringbackAudioMode = AudioManager.MODE_NORMAL
     private var pendingDialNumber: String = ""
-    private var queuedDialNumber: String? = null
     private var reconnectAttempt = 0
-    private var pendingHangupCallId: UUID? = null
+    /**
+     * Calls the user ended locally (hangup/reject). While the gateway may not
+     * know yet (WebSocket down), the action is re-sent after registration and
+     * any late incoming_call / call_resync / call_accepted for these ids is
+     * answered with the same action instead of reviving the call UI.
+     */
+    private data class LocalEnd(val action: String, val atMs: Long, var delivered: Boolean)
+    private val locallyEnded = mutableMapOf<UUID, LocalEnd>()
+    private var cancelledDialNumber: String? = null
+    private var cancelledDialAtMs = 0L
     @Volatile
     private var connectInFlight = false
     private var callRecoveryJob: Job? = null
@@ -161,7 +167,6 @@ class DeviceClient(
     private var networkSettleJob: Job? = null
     private var resyncWaitJob: Job? = null
     private var callLinkWatchdogJob: Job? = null
-    private var connectedNetworkHandle: Network? = null
     private var lastWsActivityMs = 0L
     private var connectStartedAtMs = 0L
     private var recoveryRegisteredAtMs = 0L
@@ -248,6 +253,28 @@ class DeviceClient(
 
     fun wantsPersistentConnection(): Boolean = keepConnected || appInForeground
 
+    /**
+     * The system stopped the foreground service (time limit). Keep incoming
+     * calls working through push wake: drop the persistent socket, make sure
+     * the gateway has our FCM token, and tell the user.
+     */
+    fun onForegroundServiceTimeout() {
+        Log.w(TAG, "Foreground service time limit reached — switching to push wake")
+        if (hasCallUi()) {
+            // Mid-call the service ran with phoneCall/microphone, which is not
+            // time-limited; nothing to hand over.
+            return
+        }
+        keepConnected = false
+        disconnectToIdle()
+        _statusMessage.value = msg(R.string.status_fgs_timeout_push)
+        scope.launch {
+            if (settingsStore.settings.first().isComplete) {
+                currentFcmToken = fcmManager.refreshAndUpload()
+            }
+        }
+    }
+
     fun connectForOutgoing() {
         keepConnected = true
         shouldRun = true
@@ -296,6 +323,10 @@ class DeviceClient(
         val callId = runCatching { UUID.fromString(callIdStr) }.getOrNull() ?: return
         scope.launch {
             Log.i(TAG, "Push incoming call $callId from $caller")
+            if (locallyEnded.containsKey(callId)) {
+                Log.i(TAG, "Push for locally ended call $callId ignored")
+                return@launch
+            }
             if (_incomingCall.value?.callId == callId) {
                 wakeForIncomingCall()
                 return@launch
@@ -361,7 +392,6 @@ class DeviceClient(
         idleJob?.cancel()
         networkSettleJob?.cancel()
         resyncWaitJob?.cancel()
-        unbindActiveNetwork()
         stopConnectWatchdog()
         stopAudio()
         scope.launch { discardCallRecording() }
@@ -374,7 +404,7 @@ class DeviceClient(
         webSocket = null
         reconnectAttempt = 0
         _callReconnecting.value = false
-        pendingHangupCallId = null
+        locallyEnded.clear()
         _connectionState.value = ConnectionState.STOPPED
         _statusMessage.value = msg(R.string.status_stopped)
         _incomingCall.value = null
@@ -392,7 +422,14 @@ class DeviceClient(
     /** True while dialing or any call screen should stay up (incl. optimistic outgoing UI). */
     fun isCallSessionActive(): Boolean = hasCallUi()
 
-    suspend fun dialWhenReadyViaTelecom(number: String) {
+    /** Dial from the app: through Android Telecom when available. */
+    suspend fun dialWhenReadyViaTelecom(number: String) = dialWhenReadyInternal(number, viaTelecom = true)
+
+    /** Dial for a call Telecom already placed (SipConnectionService): straight to the gateway. */
+    suspend fun dialWhenReady(number: String) = dialWhenReadyInternal(number, viaTelecom = false)
+
+    /** Connect if needed, then dial once the WebSocket is registered. */
+    private suspend fun dialWhenReadyInternal(number: String, viaTelecom: Boolean) {
         val trimmed = number.trim()
         if (trimmed.isEmpty()) {
             _statusMessage.value = msg(R.string.status_enter_number)
@@ -412,7 +449,8 @@ class DeviceClient(
                 return
             }
         }
-        if (TelecomBridge.placeOutgoing(trimmed)) {
+        if (!isPendingDial(trimmed)) return // cancelled while connecting
+        if (viaTelecom && TelecomBridge.placeOutgoing(trimmed)) {
             return
         }
         sendOutgoingDial(trimmed)
@@ -425,14 +463,10 @@ class DeviceClient(
 
     fun rejectCallFromTelecom(callId: UUID) {
         if (_incomingCall.value?.callId != callId) return
-        IncomingCallNotifier.dismiss(appContext)
-        if (_connectionState.value == ConnectionState.REGISTERED) {
-            webSocket?.sendControl(Protocol.REJECT, callId)
-        }
-        _incomingCall.value = null
-        scheduleGoIdle()
+        rejectCall()
     }
 
+    /** System UI / headset / car ended the call: same cleanup as the in-app button. */
     fun hangupCallFromTelecom(callId: UUID) {
         if (_activeCall.value?.callId != callId &&
             _outgoingCall.value?.callId != callId &&
@@ -440,31 +474,22 @@ class DeviceClient(
         ) {
             return
         }
-        pendingHangupCallId = callId
-        stopCallRecoveryLoop()
-        resyncWaitJob?.cancel()
-        reconnectJob?.cancel()
-        connectInFlight = false
-        stopRingback()
-        if (_connectionState.value == ConnectionState.REGISTERED) {
-            webSocket?.sendControl(Protocol.HANGUP, callId)
-            pendingHangupCallId = null
-        } else {
-            pendingHangupCallId = null
+        hangupCall()
+    }
+
+    /** Telecom ended an outgoing call before the gateway assigned it a call id. */
+    fun cancelOutgoingFromTelecom(number: String) {
+        val outgoing = _outgoingCall.value ?: return
+        if (outgoing.callId != PLACEHOLDER_CALL_ID) return
+        if (sameNumber(outgoing.number, number)) {
+            cancelOutgoing()
         }
-        scope.launch { completeCallEnd(callId, "hangup") }
-        IncomingCallNotifier.dismiss(appContext)
-        stopAudio()
-        _incomingCall.value = null
-        _outgoingCall.value = null
-        _activeCall.value = null
-        _callReconnecting.value = false
-        callRecoveryStartedAtMs = 0L
-        if (shouldRun && keepConnected && _connectionState.value != ConnectionState.REGISTERED) {
-            reconnectAttempt = 0
-            scheduleReconnect()
-        }
-        scheduleGoIdle()
+    }
+
+    private fun sameNumber(a: String, b: String): Boolean {
+        val da = a.filter { it.isDigit() || it == '*' || it == '#' }
+        val db = b.filter { it.isDigit() || it == '*' || it == '#' }
+        return da == db
     }
 
     fun dial(number: String) {
@@ -485,29 +510,8 @@ class DeviceClient(
         sendOutgoingDial(trimmed)
     }
 
-    /** Connect if needed and dial once the WebSocket is registered. */
-    suspend fun dialWhenReady(number: String) {
-        val trimmed = number.trim()
-        if (trimmed.isEmpty()) {
-            _statusMessage.value = msg(R.string.status_enter_number)
-            return
-        }
-        if (isRealCallUi()) {
-            _statusMessage.value = msg(R.string.status_already_in_call)
-            return
-        }
-        beginOutgoingDial(trimmed)
-        connectForOutgoing()
-        if (_connectionState.value != ConnectionState.REGISTERED) {
-            _statusMessage.value = msg(R.string.status_connecting)
-            if (!awaitRegistered(DIAL_CONNECT_TIMEOUT_MS)) {
-                cancelPendingOutgoing()
-                _statusMessage.value = msg(R.string.status_could_not_connect)
-                return
-            }
-        }
-        sendOutgoingDial(trimmed)
-    }
+    private fun isPendingDial(number: String): Boolean =
+        _outgoingCall.value?.callId == PLACEHOLDER_CALL_ID && pendingDialNumber == number
 
     private fun beginOutgoingDial(number: String) {
         clearCallRecovery()
@@ -517,6 +521,8 @@ class DeviceClient(
         resyncWaitJob?.cancel()
         reconnectJob?.cancel()
         pendingDialNumber = number
+        cancelledDialNumber = null
+        _micMuted.value = false
         enterCallSession()
         keepConnected = true
         shouldRun = true
@@ -538,6 +544,12 @@ class DeviceClient(
     private fun cancelPendingOutgoing() {
         if (_outgoingCall.value?.callId == PLACEHOLDER_CALL_ID) {
             _outgoingCall.value = null
+        }
+        if (pendingDialNumber.isNotEmpty()) {
+            // The dial may already be on its way: hang up the call if the
+            // gateway still answers with "dialing" for this number.
+            cancelledDialNumber = pendingDialNumber
+            cancelledDialAtMs = System.currentTimeMillis()
         }
         pendingDialNumber = ""
         stopRingback()
@@ -573,6 +585,7 @@ class DeviceClient(
         if (_outgoingCall.value?.callId == PLACEHOLDER_CALL_ID) {
             cancelPendingOutgoing()
             scheduleGoIdle()
+            releaseIfInBackground()
             return
         }
         hangupCall()
@@ -585,7 +598,18 @@ class DeviceClient(
             if (_connectionState.value != ConnectionState.REGISTERED) {
                 _statusMessage.value = msg(R.string.status_connecting)
                 if (!awaitRegistered(PUSH_ACCEPT_TIMEOUT_MS)) {
-                    _statusMessage.value = msg(R.string.status_could_not_connect)
+                    // Could not reach the gateway: the call cannot be answered.
+                    // Close the silent call screen instead of leaving it hanging;
+                    // if the gateway offers the call again once online, it rings again.
+                    if (_incomingCall.value?.callId == call.callId) {
+                        IncomingCallNotifier.dismiss(appContext)
+                        TelecomBridge.notifyEnded(call.callId, "failed")
+                        _incomingCall.value = null
+                        completeCallEnd(call.callId, "unanswerable")
+                        scheduleGoIdle()
+                        releaseIfInBackground()
+                    }
+                    _statusMessage.value = msg(R.string.status_answer_no_connection)
                     return@launch
                 }
             }
@@ -593,15 +617,60 @@ class DeviceClient(
         }
     }
 
+    /** Notification actions: is [callId] the incoming call still ringing? */
+    fun isRingingCall(callId: UUID): Boolean = _incomingCall.value?.callId == callId
+
+    /** Notification actions: is [callId] the call in progress (or being placed)? */
+    fun isOngoingCall(callId: UUID): Boolean =
+        _activeCall.value?.callId == callId || _outgoingCall.value?.callId == callId
+
     fun rejectCall() {
         val call = _incomingCall.value ?: return
         IncomingCallNotifier.dismiss(appContext)
-        if (_connectionState.value == ConnectionState.REGISTERED) {
-            webSocket?.sendControl(Protocol.REJECT, call.callId)
-        }
+        endLocally(call.callId, Protocol.REJECT)
         TelecomBridge.notifyEnded(call.callId, "rejected")
         _incomingCall.value = null
+        scope.launch { completeCallEnd(call.callId, "rejected") }
         scheduleGoIdle()
+        releaseIfInBackground()
+    }
+
+    /**
+     * Send hangup/reject now if online; otherwise keep it and deliver after
+     * the next registration (and make sure a reconnect is attempted).
+     */
+    private fun endLocally(callId: UUID, action: String) {
+        pruneLocallyEnded()
+        val online = _connectionState.value == ConnectionState.REGISTERED && webSocket != null
+        if (online) {
+            webSocket?.sendControl(action, callId)
+        }
+        locallyEnded[callId] = LocalEnd(action, System.currentTimeMillis(), delivered = online)
+        if (!online) {
+            shouldRun = true
+            reconnectAttempt = 0
+            scheduleReconnect()
+        }
+    }
+
+    private fun pruneLocallyEnded() {
+        val cutoff = System.currentTimeMillis() - LOCAL_END_MEMORY_MS
+        locallyEnded.entries.removeAll { it.value.atMs < cutoff }
+    }
+
+    private fun hasUndeliveredLocalEnd(): Boolean {
+        pruneLocallyEnded()
+        return locallyEnded.values.any { !it.delivered }
+    }
+
+    /** True (and the action is re-sent) if the user already ended this call. */
+    private fun rejectIfLocallyEnded(callId: UUID): Boolean {
+        pruneLocallyEnded()
+        val end = locallyEnded[callId] ?: return false
+        Log.i(TAG, "Ignoring late event for locally ended call $callId — re-sending ${end.action}")
+        webSocket?.sendControl(end.action, callId)
+        end.delivered = true
+        return true
     }
 
     fun hangupCall() {
@@ -612,9 +681,9 @@ class DeviceClient(
         if (callId == PLACEHOLDER_CALL_ID) {
             cancelPendingOutgoing()
             scheduleGoIdle()
+            releaseIfInBackground()
             return
         }
-        pendingHangupCallId = callId
         stopCallRecoveryLoop()
         resyncWaitJob?.cancel()
         clearCallRecovery()
@@ -622,12 +691,7 @@ class DeviceClient(
         connectInFlight = false
         stopRingback()
         clearUserAudioRoute()
-        if (_connectionState.value == ConnectionState.REGISTERED) {
-            webSocket?.sendControl(Protocol.HANGUP, callId)
-            pendingHangupCallId = null
-        } else {
-            pendingHangupCallId = null
-        }
+        endLocally(callId, Protocol.HANGUP)
         scope.launch { completeCallEnd(callId, "hangup") }
         IncomingCallNotifier.dismiss(appContext)
         stopAudio()
@@ -638,11 +702,8 @@ class DeviceClient(
         _activeCall.value = null
         _callReconnecting.value = false
         callRecoveryStartedAtMs = 0L
-        if (shouldRun && keepConnected && _connectionState.value != ConnectionState.REGISTERED) {
-            reconnectAttempt = 0
-            scheduleReconnect()
-        }
         scheduleGoIdle()
+        releaseIfInBackground()
     }
 
     fun cycleAudioRoute() {
@@ -654,6 +715,29 @@ class DeviceClient(
         rememberUserAudioRoute(newRoute)
         syncAudioRouteState()
         syncTelecomAudioRoute(newRoute)
+    }
+
+    /** Outputs to offer in the route menu; empty when no call audio is running. */
+    fun availableAudioRoutes(): List<CallAudioRoute> =
+        audioSession?.availableRoutes() ?: ringbackRouter?.availableRoutes() ?: emptyList()
+
+    /** The user picked an output from the route menu. */
+    fun selectAudioRoute(route: CallAudioRoute) {
+        val newRoute = when {
+            audioSession != null -> {
+                audioSession!!.applyRoute(route)
+                audioSession!!.currentRoute()
+            }
+            ringbackRouter != null -> {
+                ringbackRouter!!.applyRoute(route)
+                ringbackRouter!!.currentRoute()
+            }
+            else -> return
+        }
+        rememberUserAudioRoute(route)
+        syncAudioRouteState()
+        syncTelecomAudioRoute(route)
+        Log.i(TAG, "Audio route selected=$route actual=$newRoute")
     }
 
     fun onTelecomAudioRouteChanged(callId: UUID, route: CallAudioRoute) {
@@ -676,9 +760,12 @@ class DeviceClient(
     }
 
     fun toggleMicMute() {
-        val session = audioSession ?: return
-        session.setMuted(!session.isMuted())
-        _micMuted.value = session.isMuted()
+        if (_activeCall.value == null) return
+        // The flag is the source of truth: it survives audio restarts during
+        // reconnects and is applied to every new audio session.
+        val muted = !_micMuted.value
+        _micMuted.value = muted
+        audioSession?.setMuted(muted)
     }
 
     fun toggleCallRecording() {
@@ -701,6 +788,27 @@ class DeviceClient(
         val callId = _activeCall.value?.callId ?: return
         val newHeld = !_callHeld.value
         webSocket?.sendHold(callId, newHeld)
+    }
+
+    /**
+     * Hold/resume requested by the system (a cellular call answered or ended,
+     * a car or headset). Audio stops at once so the microphone and speaker are
+     * free for the other call; the gateway confirms with hold_changed.
+     */
+    fun setHoldFromTelecom(callId: UUID, held: Boolean) {
+        if (_activeCall.value?.callId != callId) return
+        if (_callHeld.value != held) {
+            applyCallHold(held)
+        }
+        webSocket?.sendHold(callId, held)
+    }
+
+    /** Mute from a headset, car or watch through Telecom. */
+    fun setMicMutedFromTelecom(callId: UUID, muted: Boolean) {
+        if (_activeCall.value?.callId != callId) return
+        if (_micMuted.value == muted) return
+        _micMuted.value = muted
+        audioSession?.setMuted(muted)
     }
 
     fun blindTransfer(target: String) {
@@ -788,7 +896,6 @@ class DeviceClient(
         connectInFlight = false
         stopConnectWatchdog()
         stopCallLinkWatchdog()
-        unbindActiveNetwork()
         resyncWaitJob?.cancel()
         reconnectJob?.cancel()
         pingJob?.cancel()
@@ -918,30 +1025,6 @@ class DeviceClient(
             fcmToken = fcmToken,
             listener = this,
         ).also { it.connect() }
-    }
-
-    private fun bindToActiveNetwork(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-            return false
-        }
-        val network = networkMonitor.preferredNetwork() ?: return false
-        val cm = appContext.getSystemService(ConnectivityManager::class.java)
-        val bound = cm.bindProcessToNetwork(network)
-        if (bound) {
-            connectedNetworkHandle = network
-            Log.i(TAG, "Process bound to network $network")
-        } else {
-            Log.w(TAG, "Could not bind process to network $network")
-        }
-        return bound
-    }
-
-    private fun unbindActiveNetwork() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-            return
-        }
-        connectedNetworkHandle = null
-        appContext.getSystemService(ConnectivityManager::class.java).bindProcessToNetwork(null)
     }
 
     private fun enterCallSession() {
@@ -1145,11 +1228,22 @@ class DeviceClient(
             if (
                 shouldRun &&
                 !keepConnected &&
-                !hasCallUi()
+                !hasCallUi() &&
+                !hasUndeliveredLocalEnd()
             ) {
                 goIdle()
             }
         }
+    }
+
+    /**
+     * After a call ends while no app screen is visible, release the
+     * connection the same way as when the app goes to the background
+     * (keepConnected stays true after a call otherwise).
+     */
+    private fun releaseIfInBackground() {
+        if (appInForeground || hasCallUi()) return
+        scheduleForegroundRelease()
     }
 
     private fun scheduleForegroundRelease() {
@@ -1161,6 +1255,11 @@ class DeviceClient(
                 if (_connectionState.value == ConnectionState.IDLE) {
                     DeviceService.releaseForeground(appContext)
                 } else if (!hasCallUi()) {
+                    if (hasUndeliveredLocalEnd()) {
+                        // Give the reconnect a chance to deliver hangup/reject.
+                        delay(IDLE_DISCONNECT_MS)
+                        if (hasCallUi() || appInForeground) return@launch
+                    }
                     goIdle()
                 }
                 return@launch
@@ -1170,8 +1269,7 @@ class DeviceClient(
                 appInForeground ||
                 _activeCall.value != null ||
                 _incomingCall.value != null ||
-                _outgoingCall.value != null ||
-                queuedDialNumber != null
+                _outgoingCall.value != null
             ) {
                 return@launch
             }
@@ -1211,7 +1309,6 @@ class DeviceClient(
         stopCallRecoveryLoop()
         stopCallLinkWatchdog()
         stopNetworkMonitor()
-        unbindActiveNetwork()
         webSocket?.disconnect()
         webSocket = null
         shouldRun = false
@@ -1339,6 +1436,8 @@ class DeviceClient(
                 false
             } else {
                 audioSession = session
+                session.setMuted(_micMuted.value)
+                session.setHeld(_callHeld.value)
                 callRecorder?.let { session.setRecorder(it) }
                 publishAudioRoute(session.currentRoute())
                 true
@@ -1442,9 +1541,11 @@ class DeviceClient(
         audioSession?.setRecorder(null)
         audioSession?.stop()
         audioSession = null
-        _micMuted.value = false
-        _callHeld.value = false
         if (resetRouteUi) {
+            // End of call. Audio restarts during reconnects (resetRouteUi =
+            // false) must keep mute/hold, or the mic would silently turn on.
+            _micMuted.value = false
+            _callHeld.value = false
             _speakerOn.value = false
             _audioRoute.value = CallAudioRoute.EARPIECE
             _callConnectedAt.value = null
@@ -1512,14 +1613,13 @@ class DeviceClient(
         markWsActivity()
         reconnectAttempt = 0
         reconnectJob?.cancel()
-        pendingHangupCallId?.let { callId ->
-            pendingHangupCallId = null
-            webSocket?.sendControl(Protocol.HANGUP, callId)
-            _callReconnecting.value = false
-            _connectionState.value = ConnectionState.REGISTERED
-            _statusMessage.value = msg(R.string.status_online_ready)
-            startPingLoop()
-            return
+        pruneLocallyEnded()
+        locallyEnded.forEach { (callId, end) ->
+            if (!end.delivered) {
+                Log.i(TAG, "Delivering deferred ${end.action} for $callId")
+                webSocket?.sendControl(end.action, callId)
+                end.delivered = true
+            }
         }
         _connectionState.value = ConnectionState.REGISTERED
         _statusMessage.value = if (keepConnected) {
@@ -1530,12 +1630,6 @@ class DeviceClient(
         startPingLoop()
         if (_callReconnecting.value || recoverySnapshot != null) {
             scheduleResyncOrEnd()
-        }
-        queuedDialNumber?.let { number ->
-            queuedDialNumber = null
-            if (_outgoingCall.value == null && _activeCall.value == null) {
-                dial(number)
-            }
         }
     }
 
@@ -1593,6 +1687,8 @@ class DeviceClient(
             _incomingCall.value = null
             _outgoingCall.value = null
             _activeCall.value = null
+            _micMuted.value = false
+            _callHeld.value = false
         }
         _callReconnecting.value = false
         if (shouldRun) {
@@ -1617,6 +1713,10 @@ class DeviceClient(
         state: String,
         held: Boolean,
     ) {
+        if (rejectIfLocallyEnded(callId)) {
+            if (recoverySnapshot?.callId == callId) clearCallRecovery()
+            return
+        }
         connectInFlight = false
         stopConnectWatchdog()
         stopCallRecoveryLoop()
@@ -1738,6 +1838,7 @@ class DeviceClient(
     override fun onCallHoldChanged(callId: UUID, held: Boolean) {
         if (_activeCall.value?.callId != callId) return
         applyCallHold(held)
+        TelecomBridge.notifyHeld(callId, held)
         _statusMessage.value = if (held) {
             msg(R.string.status_on_hold)
         } else {
@@ -1752,7 +1853,7 @@ class DeviceClient(
 
     override fun onError(message: String) {
         Log.e(TAG, "server error: $message")
-        _statusMessage.value = message
+        _statusMessage.value = localizeServerError(message)
         if (_outgoingCall.value?.callId == PLACEHOLDER_CALL_ID ||
             (pendingDialNumber.isNotEmpty() && _activeCall.value == null)
         ) {
@@ -1765,9 +1866,41 @@ class DeviceClient(
         }
     }
 
+    /** Gateway errors arrive in English; show the known ones in the app's language. */
+    private fun localizeServerError(message: String): String {
+        val key = message.trim().lowercase()
+        val res = when {
+            key == "call not found" -> R.string.error_call_not_found
+            key == "invalid number" -> R.string.error_invalid_number
+            key == "already in call" -> R.string.status_already_in_call
+            key == "device not mapped" -> R.string.error_device_not_mapped
+            key == "invalid credentials" -> R.string.error_invalid_credentials
+            key == "dtmf failed" -> R.string.error_dtmf_failed
+            key == "hold failed" -> R.string.error_hold_failed
+            key == "transfer failed" -> R.string.error_transfer_failed
+            key == "sip service unavailable" -> R.string.error_sip_unavailable
+            key == "sip call failed" || key == "dial failed" -> R.string.error_dial_failed
+            else -> null
+        }
+        return if (res != null) msg(res) else msg(R.string.error_server_generic, message)
+    }
+
     override fun onDialing(callId: UUID, caller: String, number: String) {
         // Late/duplicate dialing after answer must not revive ringback over the talk path.
         if (_activeCall.value != null) return
+        if (rejectIfLocallyEnded(callId)) return
+        val cancelled = cancelledDialNumber
+        if (cancelled != null &&
+            _outgoingCall.value == null &&
+            pendingDialNumber.isEmpty() &&
+            System.currentTimeMillis() - cancelledDialAtMs < LOCAL_END_MEMORY_MS &&
+            sameNumber(cancelled, number)
+        ) {
+            Log.i(TAG, "Dial to $number was cancelled locally — hanging up $callId")
+            cancelledDialNumber = null
+            endLocally(callId, Protocol.HANGUP)
+            return
+        }
         enterCallSession()
         clearCallRecovery()
         _callReconnecting.value = false
@@ -1812,6 +1945,7 @@ class DeviceClient(
     override fun onCallRinging(callId: UUID) {
         // Late call_ringing after call_accepted must not restart tones over the conversation.
         if (_activeCall.value != null) return
+        if (rejectIfLocallyEnded(callId)) return
         val current = _outgoingCall.value
         if (current == null || (current.callId != callId && current.callId != PLACEHOLDER_CALL_ID)) {
             _outgoingCall.value = OutgoingCallUi(
@@ -1832,12 +1966,14 @@ class DeviceClient(
     }
 
     override fun onIncomingCall(callId: UUID, caller: String, called: String) {
+        if (rejectIfLocallyEnded(callId)) return
         enterCallSession()
         stopRingback()
         _outgoingCall.value = null
         _activeCall.value = null
         val alreadyShowing = _incomingCall.value?.callId == callId
         if (!alreadyShowing) {
+            _micMuted.value = false
             _incomingCall.value = IncomingCallUi(callId, caller, called)
             _statusMessage.value = msg(R.string.status_incoming_from, caller)
             rememberPendingHistory(
@@ -1879,6 +2015,7 @@ class DeviceClient(
     }
 
     private fun onCallAcceptedInternal(callId: UUID) {
+        if (rejectIfLocallyEnded(callId)) return
         enterCallSession()
         val preferredRoute = capturePreferredAudioRoute()
         rememberUserAudioRoute(preferredRoute)
@@ -1955,6 +2092,15 @@ class DeviceClient(
     }
 
     override fun onCallEnded(callId: UUID, reason: String) {
+        locallyEnded.remove(callId)
+        if (!isCurrentCall(callId)) {
+            // Stale/deferred call_ended for an older call: record history only,
+            // never touch the tones, audio or UI of the current call.
+            Log.i(TAG, "call_ended for non-current call $callId ($reason)")
+            // History only: completeCallEnd would stop the current call's recorder.
+            scope.launch { finalizeHistory(callId, reason) }
+            return
+        }
         IncomingCallNotifier.dismiss(appContext)
         OngoingCallNotifier.dismiss(appContext)
         TelecomBridge.notifyEnded(callId, reason)
@@ -1964,9 +2110,7 @@ class DeviceClient(
         connectInFlight = false
         stopCallRecoveryLoop()
         leaveCallSession()
-        unbindActiveNetwork()
         clearCallRecovery()
-        pendingHangupCallId = null
         val shouldStopAudio = _activeCall.value?.callId == callId
         scope.launch { completeCallEnd(callId, reason) }
         if (_incomingCall.value?.callId == callId) {
@@ -2004,6 +2148,22 @@ class DeviceClient(
             scheduleReconnect()
         }
         scheduleGoIdle()
+        releaseIfInBackground()
+    }
+
+    /**
+     * True if [callId] is the call on screen (or there is no call at all).
+     * A new dial that has no gateway id yet is not affected by call_ended
+     * of an older call.
+     */
+    private fun isCurrentCall(callId: UUID): Boolean {
+        val outgoing = _outgoingCall.value
+        val noCall = _activeCall.value == null && _incomingCall.value == null && outgoing == null
+        return noCall ||
+            _activeCall.value?.callId == callId ||
+            _incomingCall.value?.callId == callId ||
+            outgoing?.callId == callId ||
+            recoverySnapshot?.callId == callId
     }
 
     private fun rememberPendingHistory(
@@ -2143,5 +2303,6 @@ class DeviceClient(
         private const val CALL_RECOVERY_INTERVAL_MS = 1_000L
         private const val ROUTE_SETTLING_MS = 500L
         private const val ROUTE_ENFORCE_DELAY_MS = 80L
+        private const val LOCAL_END_MEMORY_MS = 60_000L
     }
 }

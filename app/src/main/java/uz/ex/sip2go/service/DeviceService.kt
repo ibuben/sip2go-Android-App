@@ -94,6 +94,22 @@ class DeviceService : LifecycleService() {
 
     override fun onBind(intent: Intent): IBinder? = super.onBind(intent)
 
+    /**
+     * Android 15+: a time-limited foreground service type (dataSync, 6 h per
+     * 24 h) ran out. The service must stop within seconds or the app crashes.
+     * Normally not reached: idle uses specialUse on Android 14+ and calls use
+     * phoneCall, neither is time-limited; this is the safety net for the
+     * dataSync fallback.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        android.util.Log.w("DeviceService", "Foreground service timeout, type=$fgsType")
+        deviceClient.onForegroundServiceTimeout()
+        foregroundReleased = true
+        foregroundStarted = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     private fun observeState() {
         val settingsStore = (application as SipTgApp).settingsStore
         lifecycleScope.launch {
@@ -175,8 +191,8 @@ class DeviceService : LifecycleService() {
             } catch (e: Exception) {
                 android.util.Log.e("DeviceService", "startForeground failed inCall=$inCall", e)
                 if (inCall) {
-                    // Never fall back to dataSync during a call — AudioRecord will be denied
-                    // under targetSdk 34+ and both audio directions go silent.
+                    // Keep the microphone type whatever happens — without it AudioRecord
+                    // is denied under targetSdk 34+ and both audio directions go silent.
                     try {
                         startForeground(
                             NOTIFICATION_ID,
@@ -187,12 +203,23 @@ class DeviceService : LifecycleService() {
                     } catch (e2: Exception) {
                         android.util.Log.e("DeviceService", "mic FGS retry failed", e2)
                     }
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-                    )
+                } else {
+                    // specialUse refused (e.g. stripped from the manifest by a
+                    // distribution build): dataSync, time-limited on Android 15+,
+                    // onTimeout() then hands over to push wake.
+                    try {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                        )
+                    } catch (e2: Exception) {
+                        // dataSync quota exhausted for today: stay on push wake.
+                        android.util.Log.e("DeviceService", "dataSync FGS refused", e2)
+                        deviceClient.onForegroundServiceTimeout()
+                        foregroundStarted = false
+                        stopSelf()
+                    }
                 }
             }
         } else {
@@ -201,16 +228,19 @@ class DeviceService : LifecycleService() {
     }
 
     private fun foregroundServiceType(inCall: Boolean): Int {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            return if (inCall) {
-                // Keep dataSync so the WSS service stays valid while mic type is active.
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            }
+        if (inCall) {
+            // phoneCall: the type meant for VoIP calls (we hold MANAGE_OWN_CALLS),
+            // not time-limited and not counted against the dataSync quota.
+            // microphone: required to capture audio while in the background.
+            return ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         }
-        return ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // dataSync is capped at 6 h per 24 h on Android 15+; specialUse is not.
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        }
     }
 
     private fun updateNotification(state: ConnectionState, caller: String?, inCall: Boolean) {

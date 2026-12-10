@@ -78,6 +78,7 @@
     <string name="contacts_search_hint">Search contacts</string>
     <string name="contacts_empty">No contacts or read permission not granted</string>
     <string name="settings_title">Settings</string>
+    <string name="settings_app_version">Version %1$s (%2$d)</string>
     <string name="settings_battery_hint">\"Enable\" — push mode for incoming calls. Outgoing calls connect automatically when you dial.</string>
     <string name="settings_background_push_title">Background push</string>
     <string name="settings_background_push_desc">While idle, do not keep a persistent notification in the status bar. Incoming calls wake the app via push.</string>
@@ -122,6 +123,9 @@
     <string name="settings_language_system">Default</string>
     <string name="settings_language_english">English</string>
     <string name="settings_language_russian">Русский</string>
+    <string name="provision_link_confirm_title">Apply setup link?</string>
+    <string name="provision_link_confirm_message">The link will connect this app to the server %1$s and replace the current settings. Continue only if you got this link from your administrator.</string>
+    <string name="provision_link_confirm_apply">Apply</string>
     <string name="settings_qr_title">Quick setup</string>
     <string name="settings_qr_desc">Scan a one-time QR code or open a setup link from the gateway web configurator. The code is consumed on first use.</string>
     <string name="settings_qr_scan">Scan QR</string>
@@ -147,6 +151,7 @@
     <string name="status_connecting">Connecting…</string>
     <string name="status_finish_call_before_push">Finish the call before enabling background push</string>
     <string name="status_ready_push_wake">Ready — push wake enabled</string>
+    <string name="status_fgs_timeout_push">Android background limit reached — incoming calls continue via push</string>
     <string name="status_idle_plain">Idle</string>
     <string name="status_fill_credentials">Fill in server URL, device ID and token</string>
     <string name="status_online_ready">Online — ready for calls</string>
@@ -181,4 +186,15 @@
     <string name="toast_saved">Saved</string>
     <string name="label_unknown">Unknown</string>
     <string name="overlay_window_title">sip2go incoming call</string>
+    <string name="status_answer_no_connection">Could not answer — no connection to the server</string>
+    <string name="error_call_not_found">The call has already ended</string>
+    <string name="error_invalid_number">Invalid number</string>
+    <string name="error_device_not_mapped">This device has no line assigned on the server — contact your administrator</string>
+    <string name="error_invalid_credentials">The server rejected this device — set it up again (QR code)</string>
+    <string name="error_dtmf_failed">Could not send the keypad tone</string>
+    <string name="error_hold_failed">Could not put the call on hold</string>
+    <string name="error_transfer_failed">Could not transfer the call</string>
+    <string name="error_sip_unavailable">The phone line is unavailable — try again later</string>
+    <string name="error_dial_failed">Could not place the call</string>
+    <string name="error_server_generic">Server error: %1$s</string>
 </resources>

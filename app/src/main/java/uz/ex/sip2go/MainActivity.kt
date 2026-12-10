@@ -59,6 +59,12 @@ import uz.ex.sip2go.ui.theme.SipTgTheme
 class MainActivity : ComponentActivity() {
     private val app by lazy { application as SipTgApp }
     private val openHistoryRequest = mutableStateOf(false)
+
+    /**
+     * Bumped on every resume. Permission and system-setting checks read it, so
+     * warnings refresh when the user comes back from the system settings.
+     */
+    private val resumeCount = mutableStateOf(0)
     private var ringtonePickerCallback: ((String?) -> Unit)? = null
     private var applyProvisionClaim: ((ProvisionClaimResult) -> Unit)? = null
     private var pendingProvisionRaw: String? = null
@@ -180,8 +186,10 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { results ->
-        if (results.values.all { it }) {
+    ) { _ ->
+        // Only the microphone is mandatory. Contacts, Bluetooth and
+        // notifications improve the experience but must not block calls.
+        if (hasMicPermission()) {
             maybeRequestOverlayPermission()
             maybeRequestFullScreenIntent()
             startDeviceService(pendingOutgoingConnect)
@@ -197,7 +205,6 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        configureIncomingCallUi()
         super.onCreate(savedInstanceState)
         openHistoryRequest.value = intent.getBooleanExtra(EXTRA_OPEN_HISTORY, false)
         handleIncomingIntent(intent)
@@ -273,7 +280,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 pendingProvisionRaw?.let { raw ->
                     pendingProvisionRaw = null
-                    handleProvisionQr(raw)
+                    confirmProvisionLink(raw)
                 }
             }
 
@@ -292,8 +299,9 @@ class MainActivity : ComponentActivity() {
             val lastDialedNumber by app.callHistoryStore.lastDialedNumber.collectAsState(initial = null)
             val unreadMissedCount by app.callHistoryStore.unreadMissedCount.collectAsState(initial = 0)
             val openHistoryTab by openHistoryRequest
+            val resumed by resumeCount
             var telecomStatus by remember { mutableStateOf(TelecomStatus.Unavailable) }
-            LaunchedEffect(activeCall, incomingCall, outgoingCall, connectionState) {
+            LaunchedEffect(activeCall, incomingCall, outgoingCall, connectionState, resumed) {
                 telecomStatus = withContext(Dispatchers.IO) {
                     runCatching {
                         TelecomBridge.ensureRegistered()
@@ -303,6 +311,14 @@ class MainActivity : ComponentActivity() {
             }
             val serviceRunning = connectionState != ConnectionState.STOPPED
             val isIdle = connectionState == ConnectionState.IDLE
+
+            // The main screen (history, recordings, settings with the device
+            // token) must never be reachable over the lock screen: only show
+            // over it while a call is on screen.
+            val hasCallUi = activeCall != null || outgoingCall != null || incomingCall != null
+            LaunchedEffect(hasCallUi) {
+                setShowOverLockScreen(hasCallUi)
+            }
 
             LaunchedEffect(incomingCall?.callId) {
                 if (incomingCall != null) {
@@ -378,12 +394,16 @@ class MainActivity : ComponentActivity() {
                             }
                             else -> {
                                 val context = LocalContext.current
-                                val overlayOk = IncomingCallOverlay.canDrawOverlays(context)
-                                val fullScreenOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                                    context.getSystemService(NotificationManager::class.java)
-                                        .canUseFullScreenIntent()
-                                } else {
-                                    true
+                                val overlayOk = remember(resumed) {
+                                    IncomingCallOverlay.canDrawOverlays(context)
+                                }
+                                val fullScreenOk = remember(resumed) {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                        context.getSystemService(NotificationManager::class.java)
+                                            .canUseFullScreenIntent()
+                                    } else {
+                                        true
+                                    }
                                 }
                                 PhoneAppScreen(
                                     settings = draftSettings,
@@ -402,8 +422,10 @@ class MainActivity : ComponentActivity() {
                                         scope.launch {
                                             app.settingsStore.save(draftSettings)
                                             if (connectionState == ConnectionState.STOPPED) {
+                                                // Placing a call is an explicit request to connect.
+                                                app.settingsStore.setUserStopped(false)
                                                 pendingDialAfterConnect = number
-                                                requestPermissionsAndConnect(forOutgoing = true)
+                                                requestPermissionsAndConnect(forOutgoing = true, userAction = true)
                                                 return@launch
                                             }
                                             DeviceService.connect(this@MainActivity)
@@ -468,19 +490,23 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     onToggleService = {
+                                        // Stop is remembered across app restarts; any
+                                        // explicit connect clears it.
                                         if (serviceRunning && connectionState == ConnectionState.REGISTERED) {
-                                            DeviceService.stop(this@MainActivity)
+                                            stopByUser()
                                         } else if (serviceRunning && isIdle && !draftSettings.backgroundPushMode) {
                                             scope.launch {
                                                 app.settingsStore.save(draftSettings)
-                                                requestPermissionsAndConnect(forOutgoing = true)
+                                                app.settingsStore.setUserStopped(false)
+                                                requestPermissionsAndConnect(forOutgoing = true, userAction = true)
                                             }
                                         } else if (serviceRunning) {
-                                            DeviceService.stop(this@MainActivity)
+                                            stopByUser()
                                         } else {
                                             scope.launch {
                                                 app.settingsStore.save(draftSettings)
-                                                requestPermissionsAndConnect(forOutgoing = false)
+                                                app.settingsStore.setUserStopped(false)
+                                                requestPermissionsAndConnect(forOutgoing = false, userAction = true)
                                             }
                                         }
                                     },
@@ -561,6 +587,10 @@ class MainActivity : ComponentActivity() {
                 return@launch
             }
             if (app.deviceClient.connectionState.value == ConnectionState.STOPPED) {
+                if (app.settingsStore.userStopped.first()) {
+                    // The user pressed Stop earlier: stay stopped until they connect.
+                    return@launch
+                }
                 requestPermissionsAndConnect(forOutgoing = true)
             } else {
                 app.deviceClient.setAppInForeground(true)
@@ -576,10 +606,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        resumeCount.value++
+    }
+
     override fun onStop() {
-        if (!app.deviceClient.isCallSessionActive()) {
-            app.deviceClient.setAppInForeground(false)
-        }
+        // Always report: during a call DeviceClient keeps the connection up on
+        // its own, and afterwards it must know the UI is gone to go idle.
+        app.deviceClient.setAppInForeground(false)
         super.onStop()
     }
 
@@ -591,8 +626,28 @@ class MainActivity : ComponentActivity() {
             openHistoryRequest.value = true
         }
         extractProvisionRaw(intent)?.let { raw ->
-            lifecycleScope.launch { handleProvisionQr(raw) }
+            confirmProvisionLink(raw)
         }
+    }
+
+    /**
+     * A setup link can come from any web page or chat. Applying it silently
+     * would let anyone redirect calls to their own server, so ask first and
+     * show which server it points to. (A scanned QR is already a deliberate
+     * user action and is applied directly.)
+     */
+    private fun confirmProvisionLink(raw: String) {
+        val payload = QrProvisionParser.parse(raw) ?: return
+        val server = runCatching { Uri.parse(payload.server).host }.getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: payload.server
+        android.app.AlertDialog.Builder(this)
+            .setTitle(R.string.provision_link_confirm_title)
+            .setMessage(getString(R.string.provision_link_confirm_message, server))
+            .setPositiveButton(R.string.provision_link_confirm_apply) { _, _ ->
+                lifecycleScope.launch { handleProvisionQr(raw) }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun handleProvisionIntent(intent: Intent?) {
@@ -606,10 +661,10 @@ class MainActivity : ComponentActivity() {
         return raw.takeIf { QrProvisionParser.parse(it) != null }
     }
 
-    private fun configureIncomingCallUi() {
+    private fun setShowOverLockScreen(enabled: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
+            setShowWhenLocked(enabled)
+            setTurnScreenOn(enabled)
         }
     }
 
@@ -617,10 +672,28 @@ class MainActivity : ComponentActivity() {
         if (intent?.getBooleanExtra(EXTRA_INCOMING_CALL, false) != true) {
             return
         }
-        configureIncomingCallUi()
+        // Opened for a call: allow over the lock screen right away; the
+        // composition switches it off again once no call is on screen.
+        setShowOverLockScreen(true)
     }
 
-    private fun requestPermissionsAndConnect(forOutgoing: Boolean) {
+    private fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun stopByUser() {
+        lifecycleScope.launch { app.settingsStore.setUserStopped(true) }
+        DeviceService.stop(this)
+    }
+
+    /**
+     * [userAction]: the user pressed Connect or Call. Only then may we send
+     * them to system settings for overlay / full-screen permissions more than
+     * once; an automatic connect on app start asks at most once ever, after
+     * that the warnings on the main screen are enough.
+     */
+    private fun requestPermissionsAndConnect(forOutgoing: Boolean, userAction: Boolean = false) {
+        promptSystemSettings = userAction || !systemSettingsPrompted()
         val required = buildList {
             add(Manifest.permission.RECORD_AUDIO)
             add(Manifest.permission.READ_CONTACTS)
@@ -645,10 +718,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Whether the current connect may open system settings pages. */
+    private var promptSystemSettings = true
+
+    private fun systemSettingsPrompted(): Boolean =
+        getSharedPreferences(UI_PREFS, MODE_PRIVATE).getBoolean(KEY_SETTINGS_PROMPTED, false)
+
+    private fun markSystemSettingsPrompted() {
+        getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
+            .putBoolean(KEY_SETTINGS_PROMPTED, true)
+            .apply()
+    }
+
     private fun maybeRequestOverlayPermission() {
         if (IncomingCallOverlay.canDrawOverlays(this)) {
             return
         }
+        if (!promptSystemSettings) return
+        // Only one settings page per connect: the full-screen one would
+        // otherwise open on top of this one.
+        promptSystemSettings = false
+        markSystemSettingsPrompted()
         Toast.makeText(
             this,
             getString(R.string.overlay_permission_hint),
@@ -670,6 +760,9 @@ class MainActivity : ComponentActivity() {
         if (manager.canUseFullScreenIntent()) {
             return
         }
+        if (!promptSystemSettings) return
+        promptSystemSettings = false
+        markSystemSettingsPrompted()
         Toast.makeText(
             this,
             getString(R.string.full_screen_intent_hint),
@@ -697,5 +790,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_INCOMING_CALL = "incoming_call"
         const val EXTRA_OPEN_HISTORY = "open_history"
+        private const val UI_PREFS = "ui_prompts"
+        private const val KEY_SETTINGS_PROMPTED = "system_settings_prompted"
     }
 }

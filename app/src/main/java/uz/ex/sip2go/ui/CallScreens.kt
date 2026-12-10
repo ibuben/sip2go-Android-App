@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.filled.PhoneForwarded
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FiberManualRecord
@@ -38,6 +39,8 @@ import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -84,6 +87,7 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.time.Duration.Companion.seconds
 import uz.ex.sip2go.R
+import uz.ex.sip2go.SipTgApp
 import uz.ex.sip2go.audio.CallAudioRoute
 import uz.ex.sip2go.audio.ProximityScreenGuard
 
@@ -457,9 +461,12 @@ fun OngoingCallScreen(
         )
     }
 
-    DisposableEffect(connected, audioRoute) {
+    // Screen off at the ear from the first ringback tone, not only after the
+    // answer: otherwise a cheek can press hang-up or mute while it rings.
+    // Not while our own phone rings — then it is in the hand, not at the ear.
+    DisposableEffect(incomingRinging, audioRoute) {
         val guard = ProximityScreenGuard(context)
-        guard.setEnabled(connected && audioRoute == CallAudioRoute.EARPIECE)
+        guard.setEnabled(!incomingRinging && audioRoute == CallAudioRoute.EARPIECE)
         onDispose { guard.release() }
     }
 
@@ -1069,13 +1076,7 @@ private fun InCallControlsPanel(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         InCallControlSlot {
-            InCallControlButton(
-                icon = audioRouteIcon(audioRoute),
-                contentDescription = audioRouteLabel(audioRoute),
-                active = audioRoute != CallAudioRoute.EARPIECE,
-                onClick = onCycleAudio,
-                size = 56.dp,
-            )
+            AudioRouteButton(audioRoute = audioRoute, onCycleAudio = onCycleAudio)
         }
         InCallControlSlot {
             if (!outgoingOnly) {
@@ -1098,6 +1099,54 @@ private fun InCallControlsPanel(
                 ),
                 size = 56.dp,
             )
+        }
+    }
+}
+
+/**
+ * Earpiece/speaker only: a tap toggles them. With a headset or Bluetooth
+ * connected, a tap opens a list so any output can be picked again.
+ */
+@Composable
+private fun AudioRouteButton(
+    audioRoute: CallAudioRoute,
+    onCycleAudio: () -> Unit,
+) {
+    val client = (LocalContext.current.applicationContext as? SipTgApp)?.deviceClient
+    var menuOpen by remember { mutableStateOf(false) }
+    var routes by remember { mutableStateOf(emptyList<CallAudioRoute>()) }
+    Box {
+        InCallControlButton(
+            icon = audioRouteIcon(audioRoute),
+            contentDescription = audioRouteLabel(audioRoute),
+            active = audioRoute != CallAudioRoute.EARPIECE,
+            onClick = {
+                val available = client?.availableAudioRoutes().orEmpty()
+                if (available.size > 2) {
+                    routes = available
+                    menuOpen = true
+                } else {
+                    onCycleAudio()
+                }
+            },
+            size = 56.dp,
+        )
+        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            routes.forEach { route ->
+                DropdownMenuItem(
+                    text = { Text(audioRouteLabel(route)) },
+                    leadingIcon = { Icon(audioRouteIcon(route), contentDescription = null) },
+                    trailingIcon = if (route == audioRoute) {
+                        { Icon(Icons.Default.Check, contentDescription = null) }
+                    } else {
+                        null
+                    },
+                    onClick = {
+                        menuOpen = false
+                        client?.selectAudioRoute(route)
+                    },
+                )
+            }
         }
     }
 }

@@ -27,4 +27,11 @@ class OpusCodec(
         val samples = decoder.decode(packet, 0, packet.size, pcm, 0, frameSamples, false)
         return pcm.copyOf(samples)
     }
+
+    /** One frame of Opus packet-loss concealment (no packet = PLC). */
+    fun conceal(): ShortArray {
+        val pcm = ShortArray(frameSamples)
+        val samples = decoder.decode(null, 0, 0, pcm, 0, frameSamples, false)
+        return pcm.copyOf(samples.coerceAtLeast(0))
+    }
 }

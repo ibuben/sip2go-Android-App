@@ -30,8 +30,8 @@ class SipTgApp : Application() {
         super.onCreate()
         settingsStore = SettingsStore(this)
         callHistoryStore = CallHistoryStore(this)
-        deviceClient = DeviceClient(applicationContext, settingsStore, callHistoryStore)
         fcmManager = FcmManager(settingsStore)
+        deviceClient = DeviceClient(applicationContext, settingsStore, callHistoryStore, fcmManager)
         TelecomBridge.init(this)
     }
 }

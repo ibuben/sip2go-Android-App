@@ -23,7 +23,9 @@ class CallRecorder(
     private val localQueue = ArrayBlockingQueue<ShortArray>(64)
     private val remoteQueue = ArrayBlockingQueue<ShortArray>(64)
     private var writerThread: Thread? = null
+    @Volatile
     private var randomAccess: RandomAccessFile? = null
+    @Volatile
     private var dataBytesWritten = 0L
     private val frameSamples = sampleRate / 50 // 20 ms @ 8 kHz
 
@@ -59,8 +61,19 @@ class CallRecorder(
 
     fun stop(): CallRecordingResult? {
         if (!running.compareAndSet(true, false)) return null
-        writerThread?.interrupt()
+        val writer = writerThread
         writerThread = null
+        writer?.interrupt()
+        // The writer may be inside file.write(): finalizing the header or
+        // closing the file before it exits corrupts or truncates the WAV.
+        try {
+            writer?.join(WRITER_JOIN_MS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        if (writer?.isAlive == true) {
+            Log.w(TAG, "Recorder writer did not stop in time")
+        }
         localQueue.clear()
         remoteQueue.clear()
 
@@ -163,5 +176,6 @@ class CallRecorder(
     companion object {
         private const val TAG = "CallRecorder"
         private const val WAV_HEADER_SIZE = 44
+        private const val WRITER_JOIN_MS = 1_000L
     }
 }

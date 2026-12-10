@@ -9,7 +9,16 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 
-/** Tracks the system default validated network — the right signal for LTE ↔ Wi‑Fi handoff. */
+/**
+ * Tracks the system default network — the right signal for LTE ↔ Wi‑Fi handoff.
+ *
+ * A network counts as usable when it has INTERNET and is not a captive portal;
+ * Android's VALIDATED flag is NOT required. VALIDATED only means the phone
+ * reached Google's connectivity-check servers, which fails on networks that
+ * block them (censorship, corporate firewalls, some VPNs) even though our
+ * gateway on 443 is reachable. Whether the gateway actually answers is decided
+ * by the WebSocket connect/ping watchdogs, not here.
+ */
 class NetworkMonitor(
     context: Context,
     private val onNetworkAvailable: () -> Unit,
@@ -22,21 +31,25 @@ class NetworkMonitor(
     private var callback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
-    var validatedNetwork: Network? = null
+    var usableNetwork: Network? = null
         private set
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            considerNetwork(network, forceNotify = true)
+            // Android delivers onAvailable for the current network right after
+            // registration. That is not a network change: notifying it would
+            // start a needless reconnect (and call recovery) on every start.
+            // A real switch is a different Network object, or comes after a loss.
+            considerNetwork(network, forceNotify = false)
         }
 
         override fun onLost(network: Network) {
-            if (validatedNetwork == network) {
-                validatedNetwork = null
+            if (usableNetwork == network) {
+                usableNetwork = null
             }
-            val replacement = findValidatedNetwork()
+            val replacement = findUsableNetwork()
             if (replacement != null) {
-                validatedNetwork = replacement
+                usableNetwork = replacement
                 notifyAvailable()
             } else {
                 notifyLost()
@@ -44,11 +57,11 @@ class NetworkMonitor(
         }
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            if (isValidated(caps)) {
+            if (isUsable(caps)) {
                 considerNetwork(network, forceNotify = false)
-            } else if (validatedNetwork == network) {
-                validatedNetwork = findValidatedNetwork()
-                if (validatedNetwork == null) {
+            } else if (usableNetwork == network) {
+                usableNetwork = findUsableNetwork()
+                if (usableNetwork == null) {
                     notifyLost()
                 } else {
                     notifyAvailable()
@@ -59,11 +72,11 @@ class NetworkMonitor(
 
     private fun considerNetwork(network: Network, forceNotify: Boolean) {
         val caps = connectivityManager.getNetworkCapabilities(network) ?: return
-        if (!isValidated(caps)) {
+        if (!isUsable(caps)) {
             return
         }
-        val changed = forceNotify || validatedNetwork == null || validatedNetwork != network
-        validatedNetwork = network
+        val changed = forceNotify || usableNetwork == null || usableNetwork != network
+        usableNetwork = network
         if (changed) {
             notifyAvailable()
         }
@@ -79,6 +92,9 @@ class NetworkMonitor(
 
     fun start() {
         if (registered) return
+        // Know the current network before callbacks arrive, so the initial
+        // onAvailable for it is recognised as "no change".
+        usableNetwork = findUsableNetwork()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             connectivityManager.registerDefaultNetworkCallback(networkCallback)
         } else {
@@ -89,7 +105,6 @@ class NetworkMonitor(
         }
         callback = networkCallback
         registered = true
-        validatedNetwork = findValidatedNetwork()
     }
 
     fun stop() {
@@ -97,27 +112,35 @@ class NetworkMonitor(
         callback?.let { connectivityManager.unregisterNetworkCallback(it) }
         callback = null
         registered = false
-        validatedNetwork = null
+        usableNetwork = null
     }
 
-    fun hasInternet(): Boolean = findValidatedNetwork() != null
+    fun hasInternet(): Boolean = findUsableNetwork() != null
 
-    fun preferredNetwork(): Network? = validatedNetwork ?: findValidatedNetwork()
+    fun preferredNetwork(): Network? = usableNetwork ?: findUsableNetwork()
 
-    private fun findValidatedNetwork(): Network? {
-        validatedNetwork?.let { network ->
+    private fun findUsableNetwork(): Network? {
+        usableNetwork?.let { network ->
             val caps = connectivityManager.getNetworkCapabilities(network)
-            if (caps != null && isValidated(caps)) {
+            if (caps != null && isUsable(caps)) {
                 return network
             }
         }
         val active = connectivityManager.activeNetwork ?: return null
         val caps = connectivityManager.getNetworkCapabilities(active) ?: return null
-        return active.takeIf { isValidated(caps) }
+        return active.takeIf { isUsable(caps) }
     }
 
-    private fun isValidated(caps: NetworkCapabilities): Boolean {
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    private fun isUsable(caps: NetworkCapabilities): Boolean {
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        // A captive portal (hotel/airport login page) intercepts all traffic.
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+        ) {
+            // Mobile data suspended (e.g. during a GSM call on some devices).
+            return false
+        }
+        return true
     }
 }

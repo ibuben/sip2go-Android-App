@@ -23,6 +23,9 @@ class CallAudioRouter(
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var routePreference = RoutePreference.AUTO
+
+    /** The external device the user picked (headset or Bluetooth), if any. */
+    private var preferredExternal: CallAudioRoute? = null
     private var deviceCallback: AudioDeviceCallback? = null
 
     fun start(initialRoute: CallAudioRoute? = null) {
@@ -40,14 +43,16 @@ class CallAudioRouter(
         releaseKeepRoute()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching { audioManager.clearCommunicationDevice() }
-        }
-        @Suppress("DEPRECATION")
-        runCatching {
-            audioManager.stopBluetoothSco()
-            audioManager.isBluetoothScoOn = false
-            audioManager.isSpeakerphoneOn = false
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching {
+                audioManager.stopBluetoothSco()
+                audioManager.isBluetoothScoOn = false
+                audioManager.isSpeakerphoneOn = false
+            }
         }
         routePreference = RoutePreference.AUTO
+        preferredExternal = null
     }
 
     /** Unregister callbacks without resetting the active communication route. */
@@ -85,11 +90,34 @@ class CallAudioRouter(
             CallAudioRoute.WIRED_HEADSET,
             CallAudioRoute.BLUETOOTH,
             -> {
+                // Remember which external device the user picked: with both a
+                // wired headset and Bluetooth connected, AUTO alone cannot tell.
                 routePreference = RoutePreference.AUTO
+                preferredExternal = route
                 applyAutoRoute()
             }
         }
         notifyRoute()
+    }
+
+    /**
+     * Outputs the user can pick right now, in display order. The phone's own
+     * earpiece and speaker are always offered; headsets only while connected.
+     */
+    fun availableRoutes(): List<CallAudioRoute> {
+        val routes = mutableListOf<CallAudioRoute>()
+        val types = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.availableCommunicationDevices.map { it.type }
+        } else {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }
+        }.toSet()
+        if (AudioDeviceInfo.TYPE_BUILTIN_EARPIECE in types || types.isEmpty()) {
+            routes += CallAudioRoute.EARPIECE
+        }
+        routes += CallAudioRoute.SPEAKER
+        if (types.any { it in WIRED_TYPES }) routes += CallAudioRoute.WIRED_HEADSET
+        if (types.any { it in BLUETOOTH_TYPES }) routes += CallAudioRoute.BLUETOOTH
+        return routes
     }
 
     fun isSpeakerForced(): Boolean = routePreference == RoutePreference.PHONE_SPEAKER
@@ -126,10 +154,14 @@ class CallAudioRouter(
     @Suppress("DEPRECATION")
     private fun applyLegacyAutoRoute() {
         audioManager.isSpeakerphoneOn = false
-        val hasExternal = audioManager.isWiredHeadsetOn ||
-            audioManager.isBluetoothScoOn ||
-            audioManager.isBluetoothA2dpOn
-        if (hasExternal) {
+        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }
+        val hasWired = outputs.any { it in WIRED_TYPES }
+        val hasBluetooth = outputs.any { it in BLUETOOTH_TYPES }
+        // Bluetooth SCO only when a Bluetooth device is there and the user did
+        // not pick the wired headset; a wired headset needs no SCO at all.
+        val useBluetooth = hasBluetooth &&
+            !(hasWired && preferredExternal == CallAudioRoute.WIRED_HEADSET)
+        if (useBluetooth) {
             audioManager.startBluetoothSco()
             audioManager.isBluetoothScoOn = true
         } else {
@@ -138,22 +170,28 @@ class CallAudioRouter(
         }
     }
 
+    // Android 12+: setCommunicationDevice only. Mixing it with the deprecated
+    // isSpeakerphoneOn / startBluetoothSco makes some devices flip the route
+    // back; the legacy calls stay as a fallback for older versions or when
+    // no matching device is offered.
     private fun applyPhoneSpeaker() {
-        disableLegacyBluetoothSco()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val speaker = audioManager.availableCommunicationDevices.firstOrNull {
                 it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
             }
-            if (speaker != null) {
-                runCatching { audioManager.setCommunicationDevice(speaker) }
-            }
+            val ok = speaker != null &&
+                runCatching { audioManager.setCommunicationDevice(speaker) }.getOrDefault(false)
+            if (ok) return
         }
+        disableLegacyBluetoothSco()
         setSpeakerphoneLegacy(true)
     }
 
     private fun applyPhoneEarpiece() {
-        disableLegacyBluetoothSco()
-        setSpeakerphoneLegacy(false)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            disableLegacyBluetoothSco()
+            setSpeakerphoneLegacy(false)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val earpiece = audioManager.availableCommunicationDevices.firstOrNull {
                 it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
@@ -195,7 +233,14 @@ class CallAudioRouter(
 
     private fun findExternalDevice(): AudioDeviceInfo? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            return audioManager.availableCommunicationDevices.firstOrNull {
+            val devices = audioManager.availableCommunicationDevices
+            val picked = when (preferredExternal) {
+                CallAudioRoute.WIRED_HEADSET -> devices.firstOrNull { it.type in WIRED_TYPES }
+                CallAudioRoute.BLUETOOTH -> devices.firstOrNull { it.type in BLUETOOTH_TYPES }
+                else -> null
+            }
+            if (picked != null) return picked
+            return devices.firstOrNull {
                 it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                     it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
                     it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
@@ -287,5 +332,19 @@ class CallAudioRouter(
 
     companion object {
         private const val TAG = "CallAudioRouter"
+
+        private val WIRED_TYPES = setOf(
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+        )
+
+        private val BLUETOOTH_TYPES = buildSet {
+            add(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(AudioDeviceInfo.TYPE_BLE_HEADSET)
+                add(AudioDeviceInfo.TYPE_BLE_SPEAKER)
+            }
+        }
     }
 }
