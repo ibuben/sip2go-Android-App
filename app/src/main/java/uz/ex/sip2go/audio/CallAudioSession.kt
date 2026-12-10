@@ -202,6 +202,10 @@ class CallAudioSession(
         return audioRouter?.cycleOutputRoute() ?: CallAudioRoute.EARPIECE
     }
 
+    fun availableRoutes(): List<CallAudioRoute> {
+        return audioRouter?.availableRoutes() ?: emptyList()
+    }
+
     fun hasExternalAudioDevice(): Boolean {
         return audioRouter?.hasExternalAudioDevice() ?: false
     }

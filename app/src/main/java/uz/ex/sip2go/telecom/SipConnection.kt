@@ -41,9 +41,14 @@ class SipConnection(
 
     private var availableEndpoints: List<CallEndpoint> = emptyList()
 
+    /** Last mute state Telecom reported, to react only to real changes. */
+    private var telecomMuted = false
+
     init {
         connectionProperties = PROPERTY_SELF_MANAGED
-        connectionCapabilities = CAPABILITY_MUTE
+        // HOLD lets the system put this call on hold when a cellular call is
+        // answered; MUTE lets headsets, cars and watches mute the microphone.
+        connectionCapabilities = CAPABILITY_MUTE or CAPABILITY_HOLD or CAPABILITY_SUPPORT_HOLD
         setAudioModeIsVoip(true)
         setAddress(
             Uri.fromParts(PhoneAccount.SCHEME_TEL, address, null),
@@ -85,6 +90,17 @@ class SipConnection(
         scheduleRouteApply()
     }
 
+    /** The gateway confirmed hold/resume (whoever asked for it). */
+    fun markHeld(held: Boolean) {
+        if (ended) return
+        if (held) {
+            if (state != STATE_HOLDING) setOnHold()
+        } else if (state == STATE_HOLDING) {
+            setActive()
+            scheduleRouteApply()
+        }
+    }
+
     fun markDisconnected(cause: DisconnectCause) {
         if (ended) return
         ended = true
@@ -124,6 +140,37 @@ class SipConnection(
         markDisconnected(DisconnectCause(DisconnectCause.LOCAL))
     }
 
+    override fun onHold() {
+        val id = callId ?: return
+        Log.i(TAG, "Telecom hold callId=$id")
+        // Telecom expects the state change right away (e.g. to answer a GSM call).
+        setOnHold()
+        (appContext.applicationContext as SipTgApp).deviceClient.setHoldFromTelecom(id, true)
+    }
+
+    override fun onUnhold() {
+        val id = callId ?: return
+        Log.i(TAG, "Telecom unhold callId=$id")
+        setActive()
+        scheduleRouteApply()
+        (appContext.applicationContext as SipTgApp).deviceClient.setHoldFromTelecom(id, false)
+    }
+
+    /** Android 14+: mute from a headset, car or watch. */
+    override fun onMuteStateChanged(isMuted: Boolean) {
+        onTelecomMute(isMuted)
+    }
+
+    private fun onTelecomMute(muted: Boolean) {
+        if (muted == telecomMuted) return
+        telecomMuted = muted
+        val id = callId ?: return
+        Log.i(TAG, "Telecom mute=$muted callId=$id")
+        mainHandler.post {
+            (appContext.applicationContext as SipTgApp).deviceClient.setMicMutedFromTelecom(id, muted)
+        }
+    }
+
     override fun onAbort() {
         if (isIncoming) onReject() else onDisconnect()
     }
@@ -149,6 +196,10 @@ class SipConnection(
         if (supportsCallEndpointApi()) {
             return
         }
+        // Before Android 14 mute changes only arrive here, together with route
+        // changes; onTelecomMute ignores repeats so a route change cannot undo
+        // a mute made in the app.
+        onTelecomMute(state.isMuted)
         val id = callId ?: return
         val route = state.toCallAudioRoute()
         mainHandler.post {

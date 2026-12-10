@@ -722,6 +722,29 @@ class DeviceClient(
         syncTelecomAudioRoute(newRoute)
     }
 
+    /** Outputs to offer in the route menu; empty when no call audio is running. */
+    fun availableAudioRoutes(): List<CallAudioRoute> =
+        audioSession?.availableRoutes() ?: ringbackRouter?.availableRoutes() ?: emptyList()
+
+    /** The user picked an output from the route menu. */
+    fun selectAudioRoute(route: CallAudioRoute) {
+        val newRoute = when {
+            audioSession != null -> {
+                audioSession!!.applyRoute(route)
+                audioSession!!.currentRoute()
+            }
+            ringbackRouter != null -> {
+                ringbackRouter!!.applyRoute(route)
+                ringbackRouter!!.currentRoute()
+            }
+            else -> return
+        }
+        rememberUserAudioRoute(route)
+        syncAudioRouteState()
+        syncTelecomAudioRoute(route)
+        Log.i(TAG, "Audio route selected=$route actual=$newRoute")
+    }
+
     fun onTelecomAudioRouteChanged(callId: UUID, route: CallAudioRoute) {
         if (_activeCall.value?.callId != callId) return
         val preferred = userAudioRoute
@@ -770,6 +793,27 @@ class DeviceClient(
         val callId = _activeCall.value?.callId ?: return
         val newHeld = !_callHeld.value
         webSocket?.sendHold(callId, newHeld)
+    }
+
+    /**
+     * Hold/resume requested by the system (a cellular call answered or ended,
+     * a car or headset). Audio stops at once so the microphone and speaker are
+     * free for the other call; the gateway confirms with hold_changed.
+     */
+    fun setHoldFromTelecom(callId: UUID, held: Boolean) {
+        if (_activeCall.value?.callId != callId) return
+        if (_callHeld.value != held) {
+            applyCallHold(held)
+        }
+        webSocket?.sendHold(callId, held)
+    }
+
+    /** Mute from a headset, car or watch through Telecom. */
+    fun setMicMutedFromTelecom(callId: UUID, muted: Boolean) {
+        if (_activeCall.value?.callId != callId) return
+        if (_micMuted.value == muted) return
+        _micMuted.value = muted
+        audioSession?.setMuted(muted)
     }
 
     fun blindTransfer(target: String) {
@@ -1832,6 +1876,7 @@ class DeviceClient(
     override fun onCallHoldChanged(callId: UUID, held: Boolean) {
         if (_activeCall.value?.callId != callId) return
         applyCallHold(held)
+        TelecomBridge.notifyHeld(callId, held)
         _statusMessage.value = if (held) {
             msg(R.string.status_on_hold)
         } else {

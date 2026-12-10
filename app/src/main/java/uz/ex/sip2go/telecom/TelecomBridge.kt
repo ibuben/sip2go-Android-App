@@ -165,6 +165,10 @@ object TelecomBridge {
         CallConnectionRegistry.get(callId)?.markActive()
     }
 
+    fun notifyHeld(callId: UUID, held: Boolean) {
+        CallConnectionRegistry.get(callId)?.markHeld(held)
+    }
+
     fun notifyEnded(callId: UUID, reason: String) {
         val connection = CallConnectionRegistry.get(callId) ?: return
         connection.markDisconnected(DisconnectCauseMapper.fromReason(reason))
