@@ -78,6 +78,7 @@
     <string name="contacts_search_hint">Поиск контактов</string>
     <string name="contacts_empty">Нет контактов или не дано разрешение на чтение</string>
     <string name="settings_title">Настройки</string>
+    <string name="settings_app_version">Версия %1$s (%2$d)</string>
     <string name="settings_battery_hint">«Включить» — режим push для входящих. Исходящие звонки подключаются автоматически при наборе номера.</string>
     <string name="settings_background_push_title">Фоновый push</string>
     <string name="settings_background_push_desc">В режиме ожидания не держать постоянное уведомление в шторке. Входящие будят приложение через push.</string>

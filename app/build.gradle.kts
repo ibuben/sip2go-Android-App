@@ -5,6 +5,15 @@ plugins {
     id("com.google.gms.google-services")
 }
 
+// Short git commit of the build, shown in Settings next to the version so it
+// is clear exactly which build is installed. Empty outside a git checkout.
+val gitCommit: String = runCatching {
+    providers.exec {
+        commandLine("git", "rev-parse", "--short", "HEAD")
+        isIgnoreExitValue = true
+    }.standardOutput.asText.get().trim()
+}.getOrDefault("")
+
 android {
     namespace = "uz.ex.sip2go"
     compileSdk = 36
@@ -13,8 +22,9 @@ android {
         applicationId = "uz.ex.sip2go"
         minSdk = 26
         targetSdk = 36
-        versionCode = 31
-        versionName = "0.6.7"
+        versionCode = 32
+        versionName = "0.7.0"
+        buildConfigField("String", "GIT_COMMIT", "\"$gitCommit\"")
     }
 
     buildTypes {
@@ -38,6 +48,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

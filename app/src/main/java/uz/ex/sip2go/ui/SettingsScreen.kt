@@ -31,10 +31,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import android.media.RingtoneManager
 import android.net.Uri
+import uz.ex.sip2go.BuildConfig
 import uz.ex.sip2go.R
 import uz.ex.sip2go.data.AppLanguage
 import uz.ex.sip2go.data.DeviceSettings
@@ -266,7 +268,26 @@ fun SettingsScreen(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
         )
+
+        Text(
+            text = appVersionLabel(),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+            modifier = Modifier.fillMaxWidth(),
+            textAlign = TextAlign.Center,
+        )
     }
+}
+
+/** E.g. "Version 0.7.0 (32) · f4f1a60". */
+@Composable
+private fun appVersionLabel(): String {
+    val base = stringResource(
+        R.string.settings_app_version,
+        BuildConfig.VERSION_NAME,
+        BuildConfig.VERSION_CODE,
+    )
+    return if (BuildConfig.GIT_COMMIT.isNotEmpty()) "$base · ${BuildConfig.GIT_COMMIT}" else base
 }
 
 private fun ringtoneDisplayName(context: android.content.Context, uriString: String?): String {
