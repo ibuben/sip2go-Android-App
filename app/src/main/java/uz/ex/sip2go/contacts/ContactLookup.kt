@@ -6,7 +6,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.Manifest
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.provider.ContactsContract
 import android.provider.ContactsContract.PhoneLookup
 import android.util.Log
@@ -14,6 +17,9 @@ import androidx.core.content.ContextCompat
 
 object ContactLookup {
     private const val TAG = "ContactLookup"
+
+    /** Digits compared when one number is the other with a country/area code. */
+    private const val MIN_SUFFIX_DIGITS = 7
 
     fun lookup(context: Context, rawNumber: String): ContactMatch? {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS)
@@ -26,10 +32,102 @@ object ContactLookup {
         val digits = digitsOnly(number)
         if (digits.isEmpty()) return null
 
-        if (digits.length >= 7) {
+        index(context).find(digits)?.let { return it }
+        // Android's own matcher knows country-specific formats the digit
+        // index may miss; one indexed query, only for unknown numbers.
+        if (digits.length >= MIN_SUFFIX_DIGITS) {
             lookupDirect(context, number)?.let { return it }
         }
-        return lookupByDigits(context, digits)
+        return null
+    }
+
+    /**
+     * In-memory index of all contact numbers, built once and rebuilt only when
+     * the address book changes. Before, every call scanned every phone number
+     * in the address book.
+     */
+    internal class Index(entries: List<Entry>) {
+        class Entry(val digits: String, val match: ContactMatch)
+
+        private val exact = HashMap<String, ContactMatch>()
+        private val bySuffix = HashMap<String, MutableList<Entry>>()
+
+        init {
+            for (e in entries) {
+                exact.putIfAbsent(e.digits, e.match)
+                if (e.digits.length >= MIN_SUFFIX_DIGITS) {
+                    bySuffix.getOrPut(e.digits.takeLast(MIN_SUFFIX_DIGITS)) { mutableListOf() }.add(e)
+                }
+            }
+        }
+
+        fun find(digits: String): ContactMatch? {
+            exact[digits]?.let { return it }
+            if (digits.length < MIN_SUFFIX_DIGITS) return null
+            // Same number written with and without the country/area code, in
+            // either direction: "+998 90 123 45 67" vs "90 123 45 67".
+            return bySuffix[digits.takeLast(MIN_SUFFIX_DIGITS)]
+                ?.firstOrNull { it.digits.endsWith(digits) || digits.endsWith(it.digits) }
+                ?.match
+        }
+    }
+
+    @Volatile
+    private var cachedIndex: Index? = null
+
+    @Volatile
+    private var observerRegistered = false
+
+    private fun index(context: Context): Index {
+        cachedIndex?.let { return it }
+        synchronized(this) {
+            cachedIndex?.let { return it }
+            registerObserver(context)
+            val built = Index(readAllNumbers(context))
+            cachedIndex = built
+            return built
+        }
+    }
+
+    private fun registerObserver(context: Context) {
+        if (observerRegistered) return
+        runCatching {
+            context.applicationContext.contentResolver.registerContentObserver(
+                ContactsContract.Contacts.CONTENT_URI,
+                true,
+                object : ContentObserver(Handler(Looper.getMainLooper())) {
+                    override fun onChange(selfChange: Boolean) {
+                        cachedIndex = null
+                    }
+                },
+            )
+            observerRegistered = true
+        }.onFailure { Log.w(TAG, "Contacts observer not registered", it) }
+    }
+
+    private fun readAllNumbers(context: Context): List<Index.Entry> {
+        val entries = mutableListOf<Index.Entry>()
+        runCatching {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER,
+                ),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val digits = digitsOnly(cursor.getString(2) ?: continue)
+                    val name = cursor.getString(1)?.takeIf { it.isNotBlank() } ?: continue
+                    if (digits.isEmpty()) continue
+                    entries += Index.Entry(digits, ContactMatch(name, cursor.getLong(0)))
+                }
+            }
+        }.onFailure { Log.w(TAG, "Reading contacts failed", it) }
+        return entries
     }
 
     fun lookupName(context: Context, rawNumber: String): String? = lookup(context, rawNumber)?.name
@@ -108,40 +206,6 @@ object ContactLookup {
                 if (contactId <= 0L) return null
                 return ContactMatch(name = name, contactId = contactId)
             }
-        }
-        return null
-    }
-
-    private fun lookupByDigits(context: Context, digits: String): ContactMatch? {
-        if (digits.isEmpty()) return null
-        val projection = arrayOf(
-            ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
-            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-            ContactsContract.CommonDataKinds.Phone.NUMBER,
-        )
-        context.contentResolver.query(
-            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            projection,
-            null,
-            null,
-            null,
-        )?.use { cursor ->
-            val idIdx = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
-            val nameIdx = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-            val numIdx = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.NUMBER)
-            var suffixMatch: ContactMatch? = null
-            while (cursor.moveToNext()) {
-                val contactDigits = digitsOnly(cursor.getString(numIdx) ?: continue)
-                val name = cursor.getString(nameIdx) ?: continue
-                val contactId = cursor.getLong(idIdx)
-                if (contactDigits == digits) {
-                    return ContactMatch(name, contactId)
-                }
-                if (digits.length >= 7 && contactDigits.endsWith(digits)) {
-                    suffixMatch = ContactMatch(name, contactId)
-                }
-            }
-            return suffixMatch
         }
         return null
     }
