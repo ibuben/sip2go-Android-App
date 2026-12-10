@@ -286,6 +286,7 @@ class DeviceWebSocket(
 
         private fun buildClient(): OkHttpClient {
             return OkHttpClient.Builder()
+                .socketFactory(LowLatencySocketFactory())
                 .connectTimeout(5, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.SECONDS)
                 .writeTimeout(10, TimeUnit.SECONDS)
