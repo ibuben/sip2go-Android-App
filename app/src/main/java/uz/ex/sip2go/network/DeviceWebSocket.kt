@@ -149,8 +149,23 @@ class DeviceWebSocket(
     }
 
     fun sendAudio(data: ByteArray) {
-        webSocket?.send(data.toByteString(0, data.size))
+        val ws = webSocket ?: return
+        // Uplink backpressure: if the network is stalled, OkHttp's outgoing
+        // queue grows and every later frame would be heard that much later.
+        // Drop fresh audio instead of queueing stale audio; the gateway's
+        // jitter buffer conceals the gap.
+        if (ws.queueSize() > MAX_AUDIO_QUEUE_BYTES) {
+            droppedAudioFrames++
+            if (droppedAudioFrames % 50 == 1L) {
+                Log.i(TAG, "Uplink congested, dropped $droppedAudioFrames audio frames")
+            }
+            return
+        }
+        ws.send(data.toByteString(0, data.size))
     }
+
+    @Volatile
+    private var droppedAudioFrames = 0L
 
     private fun sendRegister() {
         val payload = JSONObject()
@@ -265,6 +280,9 @@ class DeviceWebSocket(
 
     companion object {
         private const val TAG = "DeviceWebSocket"
+
+        // ~10 Opus frames at 8 kHz VOIP bitrate (~200 ms of speech).
+        private const val MAX_AUDIO_QUEUE_BYTES = 600L
 
         private fun buildClient(): OkHttpClient {
             return OkHttpClient.Builder()

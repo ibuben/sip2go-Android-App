@@ -29,6 +29,17 @@ class CallAudioSession(
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
     private var captureThread: Thread? = null
+    private var playoutThread: Thread? = null
+
+    // Downlink: frames from the WebSocket go into an adaptive jitter buffer;
+    // a dedicated thread paced by AudioTrack takes exactly one frame per
+    // 20 ms. Writing straight into AudioTrack from the network thread used to
+    // keep every burst after a network stall as permanent delay.
+    private val jitterBuffer = AdaptiveJitterBuffer(
+        decode = { codec.decode(it) },
+        conceal = { codec.conceal() },
+        frameSamples = codec.frameSamples,
+    )
     private var previousAudioMode = AudioManager.MODE_NORMAL
     private var audioRouter: CallAudioRouter? = null
     @Volatile
@@ -58,6 +69,9 @@ class CallAudioSession(
         val minRecord = AudioRecord.getMinBufferSize(sampleRate, channelIn, encoding)
         val minTrack = AudioTrack.getMinBufferSize(sampleRate, channelOut, encoding)
         val bufferSize = maxOf(minRecord, minTrack, codec.frameBytes * 8)
+        // Keep the playback buffer small: buffering is done (adaptively) by
+        // the jitter buffer, AudioTrack only needs enough to avoid glitches.
+        val trackBufferSize = maxOf(minTrack, codec.frameBytes * 3)
 
         // VOICE_COMMUNICATION is required for reliable VoIP mic under modern FGS rules.
         audioRecord = AudioRecord(
@@ -88,7 +102,7 @@ class CallAudioSession(
                     .build(),
             )
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(bufferSize)
+            .setBufferSizeInBytes(trackBufferSize)
             .build()
 
         if (audioTrack?.state != AudioTrack.STATE_INITIALIZED) {
@@ -138,21 +152,42 @@ class CallAudioSession(
             }
         }, "siptg-audio-capture").also { it.start() }
 
+        val track = audioTrack
+        playoutThread = Thread({
+            var lastReport = System.currentTimeMillis()
+            while (running.get()) {
+                val pcm = if (held.get()) silenceFrame else jitterBuffer.pop()
+                if (!held.get()) recorder?.onRemoteFrame(pcm)
+                // Blocking write: AudioTrack paces this loop at the device's
+                // own playback clock, so clock drift is absorbed by the buffer.
+                val written = try {
+                    track?.write(pcm, 0, pcm.size) ?: break
+                } catch (e: Exception) {
+                    Log.e(TAG, "AudioTrack.write failed", e)
+                    break
+                }
+                if (written < 0) {
+                    Log.e(TAG, "AudioTrack.write error=$written")
+                    break
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastReport >= 30_000) {
+                    lastReport = now
+                    Log.i(TAG, "downlink jitter ${jitterBuffer.stats()}")
+                }
+            }
+        }, "siptg-audio-playout").also {
+            it.priority = Thread.MAX_PRIORITY
+            it.start()
+        }
+
         return true
     }
 
+    /** Called from the WebSocket thread; never blocks. */
     fun playIncoming(opusPayload: ByteArray) {
         if (!running.get() || held.get()) return
-        val track = audioTrack ?: return
-        try {
-            val pcm = codec.decode(opusPayload)
-            recorder?.onRemoteFrame(pcm)
-            synchronized(track) {
-                track.write(pcm, 0, pcm.size)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "decode failed", e)
-        }
+        jitterBuffer.push(opusPayload)
     }
 
     fun applySpeakerRoute() {
@@ -191,6 +226,7 @@ class CallAudioSession(
 
     fun setHeld(value: Boolean) {
         held.set(value)
+        if (value) jitterBuffer.clear()
     }
 
     fun isHeld(): Boolean = held.get()
@@ -201,6 +237,8 @@ class CallAudioSession(
         held.set(false)
         captureThread?.interrupt()
         captureThread = null
+        val playout = playoutThread
+        playoutThread = null
         audioRecord?.run {
             try {
                 stop()
@@ -211,11 +249,20 @@ class CallAudioSession(
         audioRecord = null
         audioTrack?.run {
             try {
+                // Unblocks a pending write() in the playout thread.
+                pause()
+                flush()
                 stop()
             } catch (_: Exception) {
             }
+            try {
+                playout?.join(200)
+            } catch (_: InterruptedException) {
+            }
             release()
         }
+        Log.i(TAG, "downlink jitter at end of call: ${jitterBuffer.stats()}")
+        jitterBuffer.clear()
         audioTrack = null
         audioRouter?.stop()
         audioRouter = null
