@@ -151,6 +151,7 @@
     <string name="status_connecting">Подключение…</string>
     <string name="status_finish_call_before_push">Завершите звонок перед включением фонового push</string>
     <string name="status_ready_push_wake">Готов — push wake включён</string>
+    <string name="status_fgs_timeout_push">Достигнут лимит фоновой работы Android — входящие продолжат приходить через push</string>
     <string name="status_idle_plain">Ожидание</string>
     <string name="status_fill_credentials">Заполните URL сервера, ID и токен устройства</string>
     <string name="status_online_ready">Онлайн — готов к звонкам</string>

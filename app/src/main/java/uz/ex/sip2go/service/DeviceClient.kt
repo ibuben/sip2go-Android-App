@@ -257,6 +257,28 @@ class DeviceClient(
 
     fun wantsPersistentConnection(): Boolean = keepConnected || appInForeground
 
+    /**
+     * The system stopped the foreground service (time limit). Keep incoming
+     * calls working through push wake: drop the persistent socket, make sure
+     * the gateway has our FCM token, and tell the user.
+     */
+    fun onForegroundServiceTimeout() {
+        Log.w(TAG, "Foreground service time limit reached — switching to push wake")
+        if (hasCallUi()) {
+            // Mid-call the service ran with phoneCall/microphone, which is not
+            // time-limited; nothing to hand over.
+            return
+        }
+        keepConnected = false
+        disconnectToIdle()
+        _statusMessage.value = msg(R.string.status_fgs_timeout_push)
+        scope.launch {
+            if (settingsStore.settings.first().isComplete) {
+                currentFcmToken = fcmManager.refreshAndUpload()
+            }
+        }
+    }
+
     fun connectForOutgoing() {
         keepConnected = true
         shouldRun = true

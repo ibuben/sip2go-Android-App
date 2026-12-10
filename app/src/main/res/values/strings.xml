@@ -151,6 +151,7 @@
     <string name="status_connecting">Connecting…</string>
     <string name="status_finish_call_before_push">Finish the call before enabling background push</string>
     <string name="status_ready_push_wake">Ready — push wake enabled</string>
+    <string name="status_fgs_timeout_push">Android background limit reached — incoming calls continue via push</string>
     <string name="status_idle_plain">Idle</string>
     <string name="status_fill_credentials">Fill in server URL, device ID and token</string>
     <string name="status_online_ready">Online — ready for calls</string>

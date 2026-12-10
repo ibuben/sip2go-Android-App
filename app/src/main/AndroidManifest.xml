@@ -9,6 +9,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
@@ -57,10 +59,20 @@
             </intent-filter>
         </activity>
 
+        <!--
+            Foreground service types:
+            - phoneCall|microphone during a call (self-managed Telecom call, MANAGE_OWN_CALLS);
+            - specialUse on Android 14+ for the "always online" signaling connection,
+              dataSync on older versions. dataSync is limited to 6 h / 24 h on Android 15+.
+        -->
         <service
             android:name=".service.DeviceService"
             android:exported="false"
-            android:foregroundServiceType="dataSync|microphone" />
+            android:foregroundServiceType="dataSync|microphone|phoneCall|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Persistent signaling connection to the organization's own VoIP gateway so incoming calls are delivered without relying on Google push (FCM), which may be unavailable on the user's network." />
+        </service>
 
         <service
             android:name=".telecom.SipConnectionService"
