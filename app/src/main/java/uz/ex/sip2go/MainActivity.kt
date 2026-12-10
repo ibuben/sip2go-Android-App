@@ -422,8 +422,10 @@ class MainActivity : ComponentActivity() {
                                         scope.launch {
                                             app.settingsStore.save(draftSettings)
                                             if (connectionState == ConnectionState.STOPPED) {
+                                                // Placing a call is an explicit request to connect.
+                                                app.settingsStore.setUserStopped(false)
                                                 pendingDialAfterConnect = number
-                                                requestPermissionsAndConnect(forOutgoing = true)
+                                                requestPermissionsAndConnect(forOutgoing = true, userAction = true)
                                                 return@launch
                                             }
                                             DeviceService.connect(this@MainActivity)
@@ -488,19 +490,23 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     onToggleService = {
+                                        // Stop is remembered across app restarts; any
+                                        // explicit connect clears it.
                                         if (serviceRunning && connectionState == ConnectionState.REGISTERED) {
-                                            DeviceService.stop(this@MainActivity)
+                                            stopByUser()
                                         } else if (serviceRunning && isIdle && !draftSettings.backgroundPushMode) {
                                             scope.launch {
                                                 app.settingsStore.save(draftSettings)
-                                                requestPermissionsAndConnect(forOutgoing = true)
+                                                app.settingsStore.setUserStopped(false)
+                                                requestPermissionsAndConnect(forOutgoing = true, userAction = true)
                                             }
                                         } else if (serviceRunning) {
-                                            DeviceService.stop(this@MainActivity)
+                                            stopByUser()
                                         } else {
                                             scope.launch {
                                                 app.settingsStore.save(draftSettings)
-                                                requestPermissionsAndConnect(forOutgoing = false)
+                                                app.settingsStore.setUserStopped(false)
+                                                requestPermissionsAndConnect(forOutgoing = false, userAction = true)
                                             }
                                         }
                                     },
@@ -581,6 +587,10 @@ class MainActivity : ComponentActivity() {
                 return@launch
             }
             if (app.deviceClient.connectionState.value == ConnectionState.STOPPED) {
+                if (app.settingsStore.userStopped.first()) {
+                    // The user pressed Stop earlier: stay stopped until they connect.
+                    return@launch
+                }
                 requestPermissionsAndConnect(forOutgoing = true)
             } else {
                 app.deviceClient.setAppInForeground(true)
@@ -671,7 +681,19 @@ class MainActivity : ComponentActivity() {
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
-    private fun requestPermissionsAndConnect(forOutgoing: Boolean) {
+    private fun stopByUser() {
+        lifecycleScope.launch { app.settingsStore.setUserStopped(true) }
+        DeviceService.stop(this)
+    }
+
+    /**
+     * [userAction]: the user pressed Connect or Call. Only then may we send
+     * them to system settings for overlay / full-screen permissions more than
+     * once; an automatic connect on app start asks at most once ever, after
+     * that the warnings on the main screen are enough.
+     */
+    private fun requestPermissionsAndConnect(forOutgoing: Boolean, userAction: Boolean = false) {
+        promptSystemSettings = userAction || !systemSettingsPrompted()
         val required = buildList {
             add(Manifest.permission.RECORD_AUDIO)
             add(Manifest.permission.READ_CONTACTS)
@@ -696,10 +718,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Whether the current connect may open system settings pages. */
+    private var promptSystemSettings = true
+
+    private fun systemSettingsPrompted(): Boolean =
+        getSharedPreferences(UI_PREFS, MODE_PRIVATE).getBoolean(KEY_SETTINGS_PROMPTED, false)
+
+    private fun markSystemSettingsPrompted() {
+        getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
+            .putBoolean(KEY_SETTINGS_PROMPTED, true)
+            .apply()
+    }
+
     private fun maybeRequestOverlayPermission() {
         if (IncomingCallOverlay.canDrawOverlays(this)) {
             return
         }
+        if (!promptSystemSettings) return
+        // Only one settings page per connect: the full-screen one would
+        // otherwise open on top of this one.
+        promptSystemSettings = false
+        markSystemSettingsPrompted()
         Toast.makeText(
             this,
             getString(R.string.overlay_permission_hint),
@@ -721,6 +760,9 @@ class MainActivity : ComponentActivity() {
         if (manager.canUseFullScreenIntent()) {
             return
         }
+        if (!promptSystemSettings) return
+        promptSystemSettings = false
+        markSystemSettingsPrompted()
         Toast.makeText(
             this,
             getString(R.string.full_screen_intent_hint),
@@ -748,5 +790,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_INCOMING_CALL = "incoming_call"
         const val EXTRA_OPEN_HISTORY = "open_history"
+        private const val UI_PREFS = "ui_prompts"
+        private const val KEY_SETTINGS_PROMPTED = "system_settings_prompted"
     }
 }

@@ -36,7 +36,11 @@ class NetworkMonitor(
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            considerNetwork(network, forceNotify = true)
+            // Android delivers onAvailable for the current network right after
+            // registration. That is not a network change: notifying it would
+            // start a needless reconnect (and call recovery) on every start.
+            // A real switch is a different Network object, or comes after a loss.
+            considerNetwork(network, forceNotify = false)
         }
 
         override fun onLost(network: Network) {
@@ -88,6 +92,9 @@ class NetworkMonitor(
 
     fun start() {
         if (registered) return
+        // Know the current network before callbacks arrive, so the initial
+        // onAvailable for it is recognised as "no change".
+        usableNetwork = findUsableNetwork()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             connectivityManager.registerDefaultNetworkCallback(networkCallback)
         } else {
@@ -98,7 +105,6 @@ class NetworkMonitor(
         }
         callback = networkCallback
         registered = true
-        usableNetwork = findUsableNetwork()
     }
 
     fun stop() {
