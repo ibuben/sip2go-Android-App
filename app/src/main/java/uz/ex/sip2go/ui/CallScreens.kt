@@ -461,9 +461,12 @@ fun OngoingCallScreen(
         )
     }
 
-    DisposableEffect(connected, audioRoute) {
+    // Screen off at the ear from the first ringback tone, not only after the
+    // answer: otherwise a cheek can press hang-up or mute while it rings.
+    // Not while our own phone rings — then it is in the hand, not at the ear.
+    DisposableEffect(incomingRinging, audioRoute) {
         val guard = ProximityScreenGuard(context)
-        guard.setEnabled(connected && audioRoute == CallAudioRoute.EARPIECE)
+        guard.setEnabled(!incomingRinging && audioRoute == CallAudioRoute.EARPIECE)
         onDispose { guard.release() }
     }
 
