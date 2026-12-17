@@ -24,8 +24,8 @@ android {
         applicationId = "uz.ex.sip2go"
         minSdk = 26
         targetSdk = 36
-        versionCode = 32
-        versionName = "0.7.0"
+        versionCode = 33
+        versionName = "0.7.1"
         buildConfigField("String", "GIT_COMMIT", "\"$gitCommit\"")
     }
 
